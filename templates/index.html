@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>OIR Fluorescence Analyzer</title>
+<style>
+  :root {
+    --bg:       #0f1117;
+    --surface:  #1a1d27;
+    --surface2: #22263a;
+    --border:   #2d3150;
+    --accent:   #4f8ef7;
+    --accent2:  #2ecc71;
+    --text:     #e8eaf0;
+    --muted:    #7b82a0;
+    --danger:   #e74c3c;
+    --card-r:   14px;
+  }
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  /* ── Header ── */
+  header {
+    width: 100%;
+    background: linear-gradient(135deg, #1a1d27 0%, #0f1117 100%);
+    border-bottom: 1px solid var(--border);
+    padding: 22px 40px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  header .logo {
+    width: 42px; height: 42px;
+    background: linear-gradient(135deg, var(--accent) 0%, #7b5ef8 100%);
+    border-radius: 10px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 20px;
+  }
+  header h1 { font-size: 1.45rem; font-weight: 700; letter-spacing: -.5px; }
+  header p  { font-size: .82rem; color: var(--muted); margin-top: 2px; }
+
+  /* ── Main layout ── */
+  main {
+    width: 100%;
+    max-width: 1100px;
+    padding: 32px 24px 60px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+
+  /* ── Upload card ── */
+  .upload-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--card-r);
+    padding: 28px 32px;
+  }
+  .upload-card h2 { font-size: 1.05rem; font-weight: 600; margin-bottom: 18px; }
+
+  .drop-zone {
+    border: 2px dashed var(--border);
+    border-radius: 10px;
+    padding: 40px 20px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color .2s, background .2s;
+    background: var(--surface2);
+  }
+  .drop-zone:hover, .drop-zone.dragover {
+    border-color: var(--accent);
+    background: rgba(79,142,247,.06);
+  }
+  .drop-zone .icon { font-size: 2.8rem; display: block; margin-bottom: 10px; }
+  .drop-zone p { color: var(--muted); font-size: .9rem; }
+  .drop-zone strong { color: var(--accent); }
+
+  #file-input { display: none; }
+
+  .file-chosen {
+    margin-top: 12px;
+    padding: 10px 16px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: .88rem;
+    color: var(--accent2);
+    display: none;
+    gap: 8px;
+    align-items: center;
+  }
+  .file-chosen.visible { display: flex; }
+
+  .options-row {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    margin-top: 20px;
+    flex-wrap: wrap;
+  }
+  .options-row label { font-size: .88rem; color: var(--muted); display: flex; align-items: center; gap: 8px; }
+  .options-row input[type="number"] {
+    width: 90px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 10px;
+    color: var(--text);
+    font-size: .9rem;
+  }
+  .options-row input[type="number"]:focus { outline: none; border-color: var(--accent); }
+
+  .btn-analyze {
+    margin-left: auto;
+    background: linear-gradient(135deg, var(--accent) 0%, #7b5ef8 100%);
+    color: #fff;
+    border: none;
+    border-radius: 9px;
+    padding: 11px 30px;
+    font-size: .95rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity .2s, transform .1s;
+    display: flex; align-items: center; gap: 8px;
+  }
+  .btn-analyze:hover:not(:disabled) { opacity: .88; }
+  .btn-analyze:active:not(:disabled) { transform: scale(.97); }
+  .btn-analyze:disabled { opacity: .45; cursor: not-allowed; }
+
+  /* ── Progress / status ── */
+  .status-bar {
+    display: none;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--card-r);
+    padding: 18px 28px;
+    gap: 14px;
+    align-items: center;
+    font-size: .9rem;
+  }
+  .status-bar.visible { display: flex; }
+  .spinner {
+    width: 22px; height: 22px;
+    border: 3px solid var(--border);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin .75s linear infinite;
+    flex-shrink: 0;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ── Error banner ── */
+  .error-banner {
+    display: none;
+    background: rgba(231,76,60,.12);
+    border: 1px solid rgba(231,76,60,.4);
+    border-radius: var(--card-r);
+    padding: 16px 22px;
+    font-size: .9rem;
+    color: #ff8080;
+    gap: 10px;
+    align-items: flex-start;
+  }
+  .error-banner.visible { display: flex; }
+
+  /* ── Results section ── */
+  #results { display: none; flex-direction: column; gap: 24px; }
+  #results.visible { display: flex; }
+
+  .stats-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 14px;
+  }
+  .stat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px 18px;
+  }
+  .stat-card .label { font-size: .78rem; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+  .stat-card .value { font-size: 1.55rem; font-weight: 700; margin-top: 4px; color: var(--accent); }
+  .stat-card .value.green  { color: var(--accent2); }
+  .stat-card .value.purple { color: #b27ef8; }
+
+  /* ── Image gallery ── */
+  .gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+    gap: 18px;
+  }
+  .img-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--card-r);
+    overflow: hidden;
+  }
+  .img-card .img-header {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    font-size: .88rem;
+    font-weight: 600;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .img-card img {
+    width: 100%; display: block;
+    background: #000;
+  }
+  .img-card .img-actions {
+    padding: 10px 14px;
+    display: flex; gap: 10px;
+  }
+  .btn-dl {
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 14px;
+    font-size: .82rem;
+    color: var(--text);
+    cursor: pointer;
+    text-decoration: none;
+    transition: background .15s;
+  }
+  .btn-dl:hover { background: var(--border); }
+
+  /* ── Graphs (full width) ── */
+  .graph-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--card-r);
+    overflow: hidden;
+  }
+  .graph-card .img-header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    font-size: .95rem;
+    font-weight: 600;
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .graph-card img { width: 100%; display: block; }
+  .graph-card .img-actions { padding: 10px 16px; display: flex; gap: 10px; }
+
+  /* ── Download all ── */
+  .dl-all-row {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .btn-dl-all {
+    background: linear-gradient(135deg, var(--accent2) 0%, #27ae60 100%);
+    color: #fff;
+    border: none;
+    border-radius: 9px;
+    padding: 12px 28px;
+    font-size: .95rem;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    display: flex; align-items: center; gap: 8px;
+    transition: opacity .2s;
+  }
+  .btn-dl-all:hover { opacity: .85; }
+
+  /* ── Responsive ── */
+  @media(max-width: 600px) {
+    header { padding: 16px 18px; }
+    main   { padding: 20px 14px 40px; }
+    .upload-card { padding: 20px 18px; }
+    .options-row { flex-direction: column; align-items: flex-start; }
+    .btn-analyze { margin-left: 0; width: 100%; justify-content: center; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">🔬</div>
+  <div>
+    <h1>OIR Fluorescence Analyzer</h1>
+    <p>Olympus OIR · OIB · OIF — automated cell detection &amp; ΔF/F analysis</p>
+  </div>
+</header>
+
+<main>
+
+  <!-- Upload card -->
+  <div class="upload-card">
+    <h2>Upload Olympus Image File</h2>
+
+    <div class="drop-zone" id="drop-zone">
+      <span class="icon">📂</span>
+      <p>Drag &amp; drop your <strong>.oir / .oib / .oif / .tif</strong> file here</p>
+      <p style="margin-top:6px">or <strong>click to browse</strong></p>
+    </div>
+    <input type="file" id="file-input" accept=".oir,.oib,.oif,.tif,.tiff"/>
+
+    <div class="file-chosen" id="file-chosen">
+      <span>✅</span>
+      <span id="file-chosen-name"></span>
+    </div>
+
+    <div class="options-row">
+      <label>
+        Frame interval (s):
+        <input type="number" id="frame-interval" value="1.0" min="0.001" step="0.1"/>
+      </label>
+      <button class="btn-analyze" id="btn-analyze" disabled>
+        <span>▶</span> Analyze
+      </button>
+    </div>
+  </div>
+
+  <!-- Status -->
+  <div class="status-bar" id="status-bar">
+    <div class="spinner"></div>
+    <span id="status-text">Uploading and analyzing…</span>
+  </div>
+
+  <!-- Error -->
+  <div class="error-banner" id="error-banner">
+    <span>⚠️</span>
+    <span id="error-text"></span>
+  </div>
+
+  <!-- Results -->
+  <div id="results">
+
+    <!-- Stats -->
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="label">Frames</div>
+        <div class="value" id="stat-frames">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">Image size</div>
+        <div class="value purple" id="stat-size">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">Cell area (px)</div>
+        <div class="value" id="stat-cell-area">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">BG area (px)</div>
+        <div class="value" id="stat-bg-area">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">F₀ baseline</div>
+        <div class="value green" id="stat-f0">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="label">Peak ΔF/F₀</div>
+        <div class="value" id="stat-max-df">—</div>
+      </div>
+    </div>
+
+    <!-- Image gallery: raw + overlay -->
+    <div class="gallery" id="gallery"></div>
+
+    <!-- Graphs (full-width) -->
+    <div class="graph-card" id="graphs-card" style="display:none">
+      <div class="img-header">
+        <span>📈 Fluorescence Graphs</span>
+        <a class="btn-dl" id="graphs-dl" href="#" download="fluorescence_graphs.png">⬇ Download PNG</a>
+      </div>
+      <img id="graphs-img" src="" alt="Fluorescence graphs"/>
+      <div class="img-actions"></div>
+    </div>
+
+    <!-- Download all -->
+    <div class="dl-all-row">
+      <a class="btn-dl-all" id="btn-dl-all" href="#" download="results.zip">
+        ⬇ Download All Results (ZIP)
+      </a>
+    </div>
+
+  </div><!-- /results -->
+
+</main>
+
+<script>
+const dropZone     = document.getElementById("drop-zone");
+const fileInput    = document.getElementById("file-input");
+const fileChosen   = document.getElementById("file-chosen");
+const fileChosenNm = document.getElementById("file-chosen-name");
+const btnAnalyze   = document.getElementById("btn-analyze");
+const statusBar    = document.getElementById("status-bar");
+const statusText   = document.getElementById("status-text");
+const errorBanner  = document.getElementById("error-banner");
+const errorText    = document.getElementById("error-text");
+const resultsDiv   = document.getElementById("results");
+
+let selectedFile = null;
+
+dropZone.addEventListener("click", () => fileInput.click());
+dropZone.addEventListener("dragover", e => { e.preventDefault(); dropZone.classList.add("dragover"); });
+dropZone.addEventListener("dragleave", ()  => dropZone.classList.remove("dragover"));
+dropZone.addEventListener("drop", e => {
+  e.preventDefault(); dropZone.classList.remove("dragover");
+  if (e.dataTransfer.files.length) setFile(e.dataTransfer.files[0]);
+});
+fileInput.addEventListener("change", () => { if (fileInput.files.length) setFile(fileInput.files[0]); });
+
+function setFile(f) {
+  selectedFile = f;
+  fileChosenNm.textContent = f.name + "  (" + (f.size / 1024 / 1024).toFixed(2) + " MB)";
+  fileChosen.classList.add("visible");
+  btnAnalyze.disabled = false;
+  hide(errorBanner); hide(resultsDiv);
+}
+
+btnAnalyze.addEventListener("click", async () => {
+  if (!selectedFile) return;
+  const interval = parseFloat(document.getElementById("frame-interval").value) || 1.0;
+
+  show(statusBar); hide(errorBanner); hide(resultsDiv);
+  btnAnalyze.disabled = true;
+  statusText.textContent = "Uploading file…";
+
+  const fd = new FormData();
+  fd.append("file", selectedFile);
+  fd.append("frame_interval", interval);
+
+  try {
+    statusText.textContent = "Analyzing image stack — this may take a moment…";
+    const res = await fetch("/analyze", { method: "POST", body: fd });
+    const data = await res.json();
+
+    if (!res.ok || data.error) {
+      showError(data.error || "Unknown server error");
+      return;
+    }
+
+    populateResults(data);
+    show(resultsDiv);
+  } catch(err) {
+    showError("Network error: " + err.message);
+  } finally {
+    hide(statusBar);
+    btnAnalyze.disabled = false;
+  }
+});
+
+function populateResults(d) {
+  document.getElementById("stat-frames").textContent    = d.n_frames;
+  document.getElementById("stat-size").textContent      = d.image_size;
+  document.getElementById("stat-cell-area").textContent = d.cell_area_px.toLocaleString();
+  document.getElementById("stat-bg-area").textContent   = d.bg_area_px.toLocaleString();
+  document.getElementById("stat-f0").textContent        = d.f0.toFixed(2);
+  document.getElementById("stat-max-df").textContent    = (d.max_df_f >= 0 ? "+" : "") + d.max_df_f.toFixed(4);
+
+  const jid = d.job_id;
+
+  // Gallery: raw + overlay images
+  const galleryData = [
+    { title: "📷 Raw Mean Projection", file: "01_raw_image.png", dl: "raw_image.png" },
+    { title: "🔍 Detected ROIs Overlay", file: "02_roi_overlay.png", dl: "roi_overlay.png" },
+  ];
+  const gallery = document.getElementById("gallery");
+  gallery.innerHTML = "";
+  galleryData.forEach(({ title, file, dl }) => {
+    const card = document.createElement("div");
+    card.className = "img-card";
+    card.innerHTML = `
+      <div class="img-header">
+        <span>${title}</span>
+      </div>
+      <img src="/result/${jid}/${file}" alt="${title}"/>
+      <div class="img-actions">
+        <a class="btn-dl" href="/download/${jid}/${file}" download="${dl}">⬇ PNG</a>
+      </div>`;
+    gallery.appendChild(card);
+  });
+
+  // Graphs
+  const graphsCard = document.getElementById("graphs-card");
+  graphsCard.style.display = "block";
+  document.getElementById("graphs-img").src = `/result/${jid}/03_fluorescence_graphs.png`;
+  document.getElementById("graphs-dl").href = `/download/${jid}/03_fluorescence_graphs.png`;
+
+  // Add XLSX download to graph actions
+  const graphsActions = graphsCard.querySelector(".img-actions");
+  graphsActions.innerHTML = `
+    <a class="btn-dl" href="/download/${jid}/04_fluorescence_data.xlsx" download="fluorescence_data.xlsx">⬇ Excel (.xlsx)</a>`;
+
+  // ZIP
+  document.getElementById("btn-dl-all").href = `/download/${jid}/results.zip`;
+}
+
+function show(el) { el.classList.add("visible"); }
+function hide(el) { el.classList.remove("visible"); }
+function showError(msg) { errorText.textContent = msg; show(errorBanner); }
+</script>
+</body>
+</html>

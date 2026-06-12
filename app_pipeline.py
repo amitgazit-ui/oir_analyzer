@@ -1,0 +1,162 @@
+from __future__ import annotations
+
+import traceback
+from pathlib import Path
+
+from flask import Flask, jsonify, render_template, request, send_file
+
+from oir_pipeline import PipelineConfig, PipelineService
+from oir_pipeline.exports import build_export
+
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+service = PipelineService(PipelineConfig.from_environment(Path(__file__).parent))
+
+
+def api_error(exc: Exception, status: int = 400):
+    traceback.print_exc()
+    return jsonify({"error": str(exc)}), status
+
+
+@app.get("/")
+def index():
+    return render_template("pipeline.html")
+
+
+@app.get("/api/files")
+def files():
+    return jsonify({"files": service.available_files()})
+
+
+@app.get("/api/projects")
+def projects():
+    return jsonify({"projects": service.db.list_projects()})
+
+
+@app.post("/api/projects")
+def create_project():
+    data = request.get_json(silent=True) or {}
+    try:
+        payload = service.create_project(
+            data["source_path"],
+            data.get("name"),
+            int(data.get("channel", 0)),
+            int(data.get("z_index", 0)),
+        )
+        return jsonify(payload), 201
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.post("/api/projects/synthetic")
+def create_synthetic():
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(
+            service.create_synthetic_project(int(data.get("seed", 7)))
+        ), 201
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.get("/api/projects/<project_id>")
+def project(project_id: str):
+    try:
+        return jsonify(service.project_payload(project_id))
+    except Exception as exc:
+        return api_error(exc, 404)
+
+
+@app.post("/api/projects/<project_id>/analyze")
+def analyze(project_id: str):
+    try:
+        return jsonify(service.analyze_project(project_id))
+    except Exception as exc:
+        service.db.update_project(project_id, status="failed", error=str(exc))
+        return api_error(exc, 500)
+
+
+@app.get("/api/projects/<project_id>/preview.png")
+def preview(project_id: str):
+    try:
+        return service.preview(project_id), 200, {"Content-Type": "image/png"}
+    except Exception as exc:
+        return api_error(exc, 404)
+
+
+@app.get("/api/projects/<project_id>/overlay.png")
+def overlay(project_id: str):
+    try:
+        return service.overlay(project_id), 200, {"Content-Type": "image/png"}
+    except Exception as exc:
+        return api_error(exc, 404)
+
+
+@app.post("/api/projects/<project_id>/rois")
+def add_roi(project_id: str):
+    try:
+        return jsonify(service.add_roi(project_id, request.get_json() or {})), 201
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.patch("/api/rois/<roi_id>")
+def update_roi(roi_id: str):
+    try:
+        return jsonify(service.update_roi(roi_id, request.get_json() or {}))
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.post("/api/projects/<project_id>/events")
+def update_events(project_id: str):
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify({"events": service.set_events(project_id, data.get("events", []))})
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.get("/api/projects/<project_id>/rois/<roi_id>/trace")
+def trace(project_id: str, roi_id: str):
+    try:
+        start = request.args.get("baseline_start", type=float)
+        end = request.args.get("baseline_end", type=float)
+        baseline = (start, end) if start is not None and end is not None else None
+        method = request.args.get("background", "local")
+        if method not in {"local", "global"}:
+            raise ValueError("Background must be local or global")
+        return jsonify(service.get_or_measure_trace(project_id, roi_id, baseline, method))
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.post("/api/projects/<project_id>/export")
+def export(project_id: str):
+    try:
+        path = build_export(service, project_id)
+        return jsonify({"download_url": f"/api/projects/{project_id}/download"})
+    except Exception as exc:
+        return api_error(exc, 500)
+
+
+@app.get("/api/projects/<project_id>/download")
+def download(project_id: str):
+    try:
+        project_data = service.db.get_project(project_id)
+        path = Path(project_data["project_dir"]) / f"{project_id}_results.zip"
+        if not path.exists():
+            path = build_export(service, project_id)
+        return send_file(path, as_attachment=True, download_name=path.name)
+    except Exception as exc:
+        return api_error(exc, 404)
+
+
+@app.get("/api/calibration")
+def calibration():
+    return jsonify(service.calibration_manifest())
+
+
+if __name__ == "__main__":
+    app.run(debug=True, port=5055, use_reloader=False)

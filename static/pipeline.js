@@ -1,0 +1,502 @@
+const state = {
+  projectId: null,
+  project: null,
+  recording: null,
+  events: [],
+  rois: [],
+  selectedId: null,
+  tool: "select",
+  image: null,
+  view: { scale: 1, x: 0, y: 0 },
+  drawing: null,
+  dragging: null,
+  undo: [],
+  redo: []
+};
+
+const $ = id => document.getElementById(id);
+const canvas = $("roi-canvas");
+const ctx = canvas.getContext("2d");
+const traceCanvas = $("trace-canvas");
+const traceCtx = traceCanvas.getContext("2d");
+const colors = { soma:"#27d3a2", axon:"#55a7ff", axon_segment:"#8bc5ff", punctum:"#ffb84d", unknown:"#c987ff" };
+
+function setStatus(text, busy=false) {
+  $("status-pill").textContent = text;
+  $("status-pill").style.opacity = busy ? ".72" : "1";
+}
+function showError(message) {
+  $("error-box").textContent = message;
+  $("error-box").classList.remove("hidden");
+  setStatus("Error");
+}
+function clearError() { $("error-box").classList.add("hidden"); }
+async function api(url, options={}) {
+  const response = await fetch(url, {
+    headers: { "Content-Type":"application/json", ...(options.headers || {}) },
+    ...options
+  });
+  const data = response.headers.get("content-type")?.includes("json") ? await response.json() : null;
+  if (!response.ok) throw new Error(data?.error || `Request failed (${response.status})`);
+  return data;
+}
+
+async function loadFiles() {
+  const data = await api("/api/files");
+  $("file-select").innerHTML = data.files.map(file =>
+    `<option value="${escapeHtml(file.path)}">${escapeHtml(file.name)} · ${formatBytes(file.size_bytes)}</option>`
+  ).join("");
+}
+async function loadProjects() {
+  const data=await api("/api/projects");
+  $("project-select").innerHTML=data.projects.map(project=>
+    `<option value="${project.id}">${escapeHtml(project.name)} · ${escapeHtml(project.status)} · ${escapeHtml(project.id)}</option>`
+  ).join("");
+}
+async function openExistingProject(){
+  const projectId=$("project-select").value;if(!projectId)return;
+  clearError();setStatus("Loading project",true);
+  try{await loadProject(await api(`/api/projects/${projectId}`));}
+  catch(error){showError(error.message);}
+}
+function formatBytes(value) {
+  const units = ["B","KB","MB","GB"]; let index = 0; let size = value;
+  while (size >= 1024 && index < units.length-1) { size /= 1024; index++; }
+  return `${size.toFixed(index > 1 ? 1 : 0)} ${units[index]}`;
+}
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
+}
+
+async function createProject(synthetic=false) {
+  clearError(); setStatus(synthetic ? "Generating synthetic movie" : "Importing OIR", true);
+  $("create-btn").disabled = true; $("synthetic-btn").disabled = true;
+  try {
+    const payload = synthetic
+      ? await api("/api/projects/synthetic", { method:"POST", body:JSON.stringify({seed:7}) })
+      : await api("/api/projects", {
+          method:"POST",
+          body:JSON.stringify({
+            source_path:$("file-select").value,
+            name:$("project-name").value || null,
+            channel:Number($("channel").value),
+            z_index:Number($("z-index").value)
+          })
+        });
+    await loadProject(payload);
+    await loadProjects();
+  } catch (error) { showError(error.message); }
+  finally { $("create-btn").disabled = false; $("synthetic-btn").disabled = false; }
+}
+
+async function loadProject(payload) {
+  state.project = payload.project; state.projectId = payload.project.id;
+  state.recording = payload.recording; state.events = payload.events || []; state.rois = payload.rois || [];
+  state.selectedId = null; state.undo = []; state.redo = [];
+  const learnedThreshold=Number(state.project.parameters?.high_confidence ?? .72);
+  $("confidence-filter").value=learnedThreshold;
+  $("confidence-value").textContent=learnedThreshold.toFixed(2);
+  const detectionComplete=state.project.status==="review" && state.rois.some(roi=>roi.source==="automatic");
+  $("analyze-btn").disabled=detectionComplete;
+  $("analyze-btn").textContent=detectionComplete?"Detection complete":"Detect structures";
+  $("workspace").classList.remove("hidden"); $("export-btn").disabled = false;
+  $("project-summary").classList.remove("hidden");
+  $("project-summary").textContent = `${state.project.name} · ${state.recording.frames} frames · ${state.recording.width}×${state.recording.height} · ${state.recording.pixel_size_um.toFixed(4)} µm/pixel · Next: click Detect structures in the Review panel below.`;
+  $("viewer-meta").textContent = `${state.recording.frames} frames · ${state.recording.dtype || state.project.metadata.dtype}`;
+  const baselineEnd = state.events.length ? state.events[0].start_s :
+    state.recording.timestamps_s[Math.max(1, Math.floor(state.recording.frames * .2))];
+  $("baseline-start").value = state.recording.timestamps_s[0].toFixed(3);
+  $("baseline-end").value = Number(baselineEnd).toFixed(3);
+  $("stimulus-start").value = state.events.length ? Number(state.events[0].start_s).toFixed(3) : "";
+  state.image = new Image();
+  state.image.onload = () => { resizeCanvas(); resetView(); render(); };
+  state.image.src = `/api/projects/${state.projectId}/preview.png?${Date.now()}`;
+  updateRoiList(); updateSelectionControls(); setStatus(state.project.status);
+}
+
+async function analyze() {
+  if (!state.projectId) return;
+  clearError(); setStatus("Registering and detecting", true); $("analyze-btn").disabled = true;
+  try {
+    const payload = await api(`/api/projects/${state.projectId}/analyze`, {method:"POST", body:"{}"});
+    await loadProject(payload);
+    setStatus(`Review ${state.rois.length} ROIs`);
+  } catch (error) { showError(error.message); }
+  finally {
+    const complete=state.project?.status==="review" && state.rois.some(roi=>roi.source==="automatic");
+    $("analyze-btn").disabled=complete;
+    $("analyze-btn").textContent=complete?"Detection complete":"Detect structures";
+  }
+}
+
+function resizeCanvas() {
+  const rect = $("canvas-wrap").getBoundingClientRect();
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(rect.width * ratio); canvas.height = Math.round(rect.height * ratio);
+  canvas.style.width = `${rect.width}px`; canvas.style.height = `${rect.height}px`;
+  ctx.setTransform(ratio,0,0,ratio,0,0);
+}
+function resetView() {
+  if (!state.image) return;
+  const rect = canvas.getBoundingClientRect();
+  state.view.scale = Math.min(rect.width/state.image.width, rect.height/state.image.height);
+  state.view.x = (rect.width - state.image.width*state.view.scale)/2;
+  state.view.y = (rect.height - state.image.height*state.view.scale)/2;
+  render();
+}
+function screenToImage(x,y) {
+  return [(x-state.view.x)/state.view.scale, (y-state.view.y)/state.view.scale];
+}
+function imageToScreen(point) {
+  return [state.view.x + point[0]*state.view.scale, state.view.y + point[1]*state.view.scale];
+}
+
+function visibleRois() {
+  const threshold = Number($("confidence-filter").value);
+  const uncertain = $("show-uncertain").checked;
+  return state.rois.filter(roi => roi.visible && (uncertain || roi.confidence >= threshold));
+}
+function render() {
+  const rect = canvas.getBoundingClientRect();
+  ctx.clearRect(0,0,rect.width,rect.height);
+  if (!state.image) return;
+  ctx.save();
+  ctx.translate(state.view.x,state.view.y); ctx.scale(state.view.scale,state.view.scale);
+  ctx.drawImage(state.image,0,0);
+  const rois=visibleRois(), selected=rois.find(roi=>roi.id===state.selectedId);
+  for (const roi of rois) {
+    if (roi.id !== state.selectedId) {
+      drawGeometry(
+        roi.geometry,
+        colors[roi.class_name] || colors.unknown,
+        false,
+        roi.status,
+        selected ? .25 : 1
+      );
+    }
+  }
+  if(selected){
+    drawGeometry(selected.geometry,colors[selected.class_name]||colors.unknown,true,selected.status,1);
+    drawSelectedLabel(selected);
+  }
+  if (state.drawing) drawGeometry(state.drawing.geometry, "#ffffff", true, "drawing");
+  ctx.restore();
+}
+function drawGeometry(g, color, selected=false, status="pending", opacity=1) {
+  ctx.save(); ctx.strokeStyle = color; ctx.fillStyle = `${color}2d`;
+  ctx.globalAlpha=opacity;
+  ctx.lineWidth = (selected ? 5 : 1.5)/state.view.scale;
+  if(selected){
+    ctx.strokeStyle="#ffffff";ctx.fillStyle=`${color}66`;
+    ctx.shadowColor=color;ctx.shadowBlur=14/state.view.scale;
+  }
+  if (status === "rejected") ctx.globalAlpha = .35;
+  if (g.type === "ellipse") {
+    ctx.beginPath(); ctx.ellipse(g.center[0],g.center[1],Math.max(1,g.radii[0]),Math.max(1,g.radii[1]),(g.rotation||0)*Math.PI/180,0,Math.PI*2); ctx.fill(); ctx.stroke();
+    if (selected) {
+      for (const point of [[g.center[0]+g.radii[0],g.center[1]],[g.center[0],g.center[1]+g.radii[1]]]) {
+        ctx.beginPath();ctx.arc(point[0],point[1],4/state.view.scale,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+      }
+    }
+  } else if (g.type === "polygon" || g.type === "polyline") {
+    if (!g.points?.length) { ctx.restore(); return; }
+    ctx.beginPath(); ctx.moveTo(...g.points[0]); for (const point of g.points.slice(1)) ctx.lineTo(...point);
+    if (g.type === "polygon") { ctx.closePath(); ctx.fill(); }
+    if (g.type === "polyline") {
+      const physicalWidth=Math.max(2,(g.width_um || .8)/(state.recording?.pixel_size_um || 1));
+      ctx.lineWidth=(physicalWidth+(selected?5:0))/state.view.scale;
+    }
+    ctx.stroke();
+    if (selected) for (const point of g.points) { ctx.beginPath(); ctx.arc(point[0],point[1],4/state.view.scale,0,Math.PI*2); ctx.fillStyle=color; ctx.fill(); }
+  } else if (g.type === "brush") {
+    for (const point of g.points || []) { ctx.beginPath(); ctx.arc(point[0],point[1],g.radius_px||5,0,Math.PI*2); ctx.fill(); }
+  }
+  ctx.restore();
+}
+function drawSelectedLabel(roi){
+  const center=geometryCenter(roi.geometry), text=`${roi.label} · ${roi.class_name} · ${roi.id}`;
+  const fontSize=14/state.view.scale,padding=5/state.view.scale;
+  ctx.save();ctx.shadowColor="transparent";ctx.globalAlpha=1;ctx.font=`700 ${fontSize}px system-ui`;
+  const width=ctx.measureText(text).width+padding*2,x=center[0]+10/state.view.scale,y=center[1]-10/state.view.scale;
+  ctx.fillStyle="rgba(0,0,0,.82)";ctx.fillRect(x,y-fontSize-padding,width,fontSize+padding*2);
+  ctx.fillStyle="#ffffff";ctx.fillText(text,x+padding,y);ctx.restore();
+}
+
+function geometryCenter(g) {
+  if (g.center) return g.center;
+  const points = g.points || [[0,0]];
+  return [points.reduce((s,p)=>s+p[0],0)/points.length, points.reduce((s,p)=>s+p[1],0)/points.length];
+}
+function nearestRoi(point) {
+  let best=null, bestDistance=Infinity;
+  for (const roi of visibleRois()) {
+    const center = geometryCenter(roi.geometry);
+    const d = Math.hypot(point[0]-center[0], point[1]-center[1]);
+    const tolerance = roi.geometry.type === "ellipse" ? Math.max(...roi.geometry.radii)+8 : 18/state.view.scale;
+    if (d < tolerance && d < bestDistance) { best=roi; bestDistance=d; }
+  }
+  return best;
+}
+function translateGeometry(g, dx, dy) {
+  const copy = structuredClone(g);
+  if (copy.center) { copy.center[0]+=dx; copy.center[1]+=dy; }
+  if (copy.points) copy.points = copy.points.map(([x,y])=>[x+dx,y+dy]);
+  return copy;
+}
+function editHandle(roi, point) {
+  if (!roi) return null;
+  const tolerance = 10/state.view.scale;
+  const geometry = roi.geometry;
+  if (["polygon","polyline"].includes(geometry.type)) {
+    let best=null, distance=Infinity;
+    geometry.points.forEach((vertex,index)=>{
+      const candidate=Math.hypot(point[0]-vertex[0],point[1]-vertex[1]);
+      if(candidate<tolerance && candidate<distance){best={kind:"vertex",index};distance=candidate;}
+    });
+    return best;
+  }
+  if (geometry.type === "ellipse") {
+    const handles = [
+      [geometry.center[0]+geometry.radii[0],geometry.center[1]],
+      [geometry.center[0],geometry.center[1]+geometry.radii[1]]
+    ];
+    const index=handles.findIndex(handle=>Math.hypot(point[0]-handle[0],point[1]-handle[1])<tolerance);
+    return index >= 0 ? {kind:"ellipse-radius",index} : null;
+  }
+  return null;
+}
+function snapshot() {
+  state.undo.push(structuredClone(state.rois)); if (state.undo.length > 30) state.undo.shift();
+  state.redo = []; updateUndoButtons();
+}
+
+canvas.addEventListener("pointerdown", event => {
+  const rect=canvas.getBoundingClientRect(), screen=[event.clientX-rect.left,event.clientY-rect.top], point=screenToImage(...screen);
+  canvas.setPointerCapture(event.pointerId);
+  if (state.tool === "pan") { state.dragging={kind:"pan",screen,start:{...state.view}}; return; }
+  if (state.tool === "select") {
+    const selected=state.rois.find(roi=>roi.id===state.selectedId);
+    const handle=editHandle(selected,point);
+    const roi=handle ? selected : nearestRoi(point);
+    selectRoi(roi?.id || null);
+    if (roi) {
+      snapshot();
+      state.dragging={kind:handle?.kind||"roi",id:roi.id,point,index:handle?.index,geometry:structuredClone(roi.geometry)};
+    }
+  } else if (state.tool === "ellipse") {
+    state.drawing={geometry:{type:"ellipse",center:point,radii:[1,1],rotation:0},start:point};
+  } else if (state.tool === "brush") {
+    state.drawing={geometry:{type:"brush",points:[point],radius_px:Math.max(3,Math.round(.8/(state.recording?.pixel_size_um||1)))}};
+  } else if (["polygon","polyline"].includes(state.tool)) {
+    if (!state.drawing) state.drawing={geometry:{type:state.tool,points:[point],...(state.tool==="polyline"?{width_um:.8}:{})}};
+    else state.drawing.geometry.points.push(point);
+    render();
+  }
+});
+canvas.addEventListener("pointermove", event => {
+  const rect=canvas.getBoundingClientRect(), screen=[event.clientX-rect.left,event.clientY-rect.top], point=screenToImage(...screen);
+  if (state.dragging?.kind === "pan") {
+    state.view.x=state.dragging.start.x+screen[0]-state.dragging.screen[0]; state.view.y=state.dragging.start.y+screen[1]-state.dragging.screen[1]; render();
+  } else if (state.dragging?.kind === "roi") {
+    const roi=state.rois.find(r=>r.id===state.dragging.id); if (!roi) return;
+    roi.geometry=translateGeometry(state.dragging.geometry,point[0]-state.dragging.point[0],point[1]-state.dragging.point[1]); render();
+  } else if (state.dragging?.kind === "vertex") {
+    const roi=state.rois.find(r=>r.id===state.dragging.id); if (!roi) return;
+    roi.geometry.points[state.dragging.index]=point; render();
+  } else if (state.dragging?.kind === "ellipse-radius") {
+    const roi=state.rois.find(r=>r.id===state.dragging.id); if (!roi) return;
+    const center=roi.geometry.center;
+    roi.geometry.radii[state.dragging.index]=Math.max(1,Math.abs(point[state.dragging.index]-center[state.dragging.index]));
+    render();
+  } else if (state.drawing?.geometry.type === "ellipse") {
+    state.drawing.geometry.radii=[Math.abs(point[0]-state.drawing.start[0]),Math.abs(point[1]-state.drawing.start[1])]; render();
+  } else if (state.drawing?.geometry.type === "brush" && event.buttons) {
+    state.drawing.geometry.points.push(point); render();
+  }
+});
+canvas.addEventListener("pointerup", async () => {
+  if (["roi","vertex","ellipse-radius"].includes(state.dragging?.kind)) await saveSelected();
+  state.dragging=null;
+  if (state.drawing && ["ellipse","brush"].includes(state.drawing.geometry.type)) await finishDrawing();
+});
+canvas.addEventListener("dblclick", async event => {
+  if (state.drawing && ["polygon","polyline"].includes(state.drawing.geometry.type)) {
+    event.preventDefault(); await finishDrawing();
+  }
+});
+canvas.addEventListener("wheel", event => {
+  event.preventDefault(); const rect=canvas.getBoundingClientRect(), sx=event.clientX-rect.left, sy=event.clientY-rect.top;
+  const before=screenToImage(sx,sy), factor=event.deltaY<0?1.13:.885;
+  state.view.scale=Math.max(.08,Math.min(20,state.view.scale*factor));
+  state.view.x=sx-before[0]*state.view.scale; state.view.y=sy-before[1]*state.view.scale; render();
+},{passive:false});
+
+async function finishDrawing() {
+  const geometry=state.drawing.geometry; state.drawing=null;
+  const minimum = geometry.type === "ellipse" ? geometry.radii[0] > 1 && geometry.radii[1] > 1 : (geometry.points?.length || 0) >= 2;
+  if (!minimum) { render(); return; }
+  try {
+    const roi=await api(`/api/projects/${state.projectId}/rois`,{method:"POST",body:JSON.stringify({
+      class_name:$("roi-class").value,label:$("roi-label").value||`Manual ${$("roi-class").value}`,geometry,status:"accepted"
+    })});
+    snapshot(); state.rois.push(roi); selectRoi(roi.id); updateRoiList(); render();
+  } catch(error){showError(error.message);}
+}
+function selectRoi(id) {
+  state.selectedId=id; const roi=state.rois.find(r=>r.id===id);
+  $("roi-class").value=roi?.class_name||"soma"; $("roi-label").value=roi?.label||"";
+  updateSelectionControls(); updateRoiList(); render();
+  if (roi) loadTrace();
+}
+function updateSelectionControls() {
+  const enabled=Boolean(state.selectedId);
+  for (const id of ["accept-btn","reject-btn","save-roi-btn","delete-btn"]) $(id).disabled=!enabled;
+}
+function updateRoiList() {
+  const rois=visibleRois(); $("roi-count").textContent=rois.length;
+  $("roi-list").innerHTML=rois.map(roi=>`<div class="roi-item ${roi.id===state.selectedId?"selected":""} ${roi.status}" data-id="${roi.id}">
+    <span class="roi-dot" style="background:${colors[roi.class_name]||colors.unknown}"></span>
+    <span class="roi-name">${escapeHtml(roi.label)} <small>${escapeHtml(roi.id)}</small></span>
+    <span class="confidence">${roi.confidence.toFixed(2)}</span>
+    <button class="roi-delete" data-delete-id="${roi.id}" title="Delete ROI" aria-label="Delete ${escapeHtml(roi.label)}">×</button></div>`).join("");
+  document.querySelectorAll(".roi-item").forEach(item=>item.addEventListener("click",()=>selectRoi(item.dataset.id)));
+  document.querySelectorAll(".roi-delete").forEach(button=>button.addEventListener("click",async event=>{
+    event.stopPropagation();await quickDeleteRoi(button.dataset.deleteId);
+  }));
+  render();
+}
+async function quickDeleteRoi(id){
+  const roi=state.rois.find(item=>item.id===id);if(!roi)return;
+  snapshot();
+  try{
+    const updated=await api(`/api/rois/${id}`,{method:"PATCH",body:JSON.stringify({visible:0})});
+    state.rois[state.rois.findIndex(item=>item.id===id)]=updated;
+    if(state.selectedId===id)state.selectedId=null;
+    updateRoiList();updateSelectionControls();
+  }catch(error){showError(error.message);}
+}
+async function patchSelected(changes) {
+  const roi=state.rois.find(r=>r.id===state.selectedId); if(!roi)return;
+  snapshot();
+  try {
+    const updated=await api(`/api/rois/${roi.id}`,{method:"PATCH",body:JSON.stringify(changes)});
+    state.rois[state.rois.findIndex(r=>r.id===roi.id)]=updated; selectRoi(updated.id);
+  } catch(error){showError(error.message);}
+}
+async function saveSelected() {
+  const roi=state.rois.find(r=>r.id===state.selectedId); if(!roi)return;
+  try {
+    const updated=await api(`/api/rois/${roi.id}`,{method:"PATCH",body:JSON.stringify({
+      geometry:roi.geometry,class_name:$("roi-class").value,
+      label:$("roi-label").value||roi.label,status:"accepted"
+    })});
+    state.rois[state.rois.findIndex(r=>r.id===roi.id)]=updated; updateRoiList();
+  } catch(error){showError(error.message);}
+}
+
+async function loadTrace() {
+  if(!state.selectedId)return; setStatus("Calculating trace",true);
+  try {
+    const params=new URLSearchParams({background:$("background-method").value,baseline_start:$("baseline-start").value,baseline_end:$("baseline-end").value});
+    const response=await api(`/api/projects/${state.projectId}/rois/${state.selectedId}/trace?${params}`);
+    drawTrace(response.data); setStatus("Review");
+  } catch(error){showError(error.message);}
+}
+function drawTrace(data) {
+  const rect=traceCanvas.getBoundingClientRect(), ratio=window.devicePixelRatio||1;
+  traceCanvas.width=Math.round(rect.width*ratio); traceCanvas.height=Math.round(220*ratio);
+  traceCtx.setTransform(ratio,0,0,ratio,0,0); traceCtx.clearRect(0,0,rect.width,220);
+  const pad={l:48,r:18,t:18,b:32}, w=rect.width-pad.l-pad.r,h=220-pad.t-pad.b;
+  const x=data.time_s, y=data.dff.map(value=>Number.isFinite(value)?value:null);
+  const finiteY=y.filter(Number.isFinite);
+  if(!finiteY.length){$("trace-stats").textContent="No finite trace values are available for this ROI.";return;}
+  const ymin=Math.min(...finiteY), ymax=Math.max(...finiteY), span=Math.max(ymax-ymin,.01);
+  traceCtx.strokeStyle="#d8e0df"; traceCtx.lineWidth=1;
+  for(let i=0;i<=4;i++){const py=pad.t+h*i/4;traceCtx.beginPath();traceCtx.moveTo(pad.l,py);traceCtx.lineTo(pad.l+w,py);traceCtx.stroke();}
+  traceCtx.strokeStyle="#087f76";traceCtx.lineWidth=2;traceCtx.beginPath();
+  let drawing=false;
+  y.forEach((value,index)=>{
+    if(!Number.isFinite(value)){drawing=false;return;}
+    const px=pad.l+w*(x[index]-x[0])/Math.max(x.at(-1)-x[0],1e-9),py=pad.t+h*(1-(value-ymin)/span);
+    drawing?traceCtx.lineTo(px,py):traceCtx.moveTo(px,py);drawing=true;
+  });traceCtx.stroke();
+  for(const event of state.events){const px=pad.l+w*(event.start_s-x[0])/Math.max(x.at(-1)-x[0],1e-9);traceCtx.strokeStyle="#d68a18";traceCtx.beginPath();traceCtx.moveTo(px,pad.t);traceCtx.lineTo(px,pad.t+h);traceCtx.stroke();}
+  traceCtx.fillStyle="#6c7b86";traceCtx.font="11px system-ui";traceCtx.fillText("ΔF/F",6,16);traceCtx.fillText(`${x[0].toFixed(1)} s`,pad.l,214);traceCtx.fillText(`${x.at(-1).toFixed(1)} s`,pad.l+w-32,214);
+  $("trace-stats").textContent=`F₀ ${Number(data.f0).toFixed(3)} · Area ${data.area_px} px · Peak ΔF/F ${Math.max(...finiteY).toFixed(4)} · ${data.background_method} background`;
+}
+
+function updateUndoButtons(){ $("undo-btn").disabled=!state.undo.length; $("redo-btn").disabled=!state.redo.length; }
+async function restoreHistory(from,to){
+  if(!from.length)return;
+  const current=structuredClone(state.rois), target=from.pop();
+  to.push(current);
+  setStatus("Saving history",true);
+  try{
+    const currentById=new Map(current.map(roi=>[roi.id,roi]));
+    const targetById=new Map(target.map(roi=>[roi.id,roi]));
+    const requests=[];
+    for(const roi of target){
+      const existing=currentById.get(roi.id);
+      if(!existing || JSON.stringify(existing)!==JSON.stringify(roi)){
+        requests.push(api(`/api/rois/${roi.id}`,{method:"PATCH",body:JSON.stringify({
+          geometry:roi.geometry,class_name:roi.class_name,label:roi.label,
+          status:roi.status,visible:roi.visible
+        })}));
+      }
+    }
+    for(const roi of current){
+      if(!targetById.has(roi.id)){
+        requests.push(api(`/api/rois/${roi.id}`,{method:"PATCH",body:JSON.stringify({visible:0})}));
+      }
+    }
+    await Promise.all(requests);
+    state.rois=target;
+    if(!state.rois.some(roi=>roi.id===state.selectedId))state.selectedId=null;
+    updateUndoButtons();updateRoiList();updateSelectionControls();setStatus("Review");
+    if(state.selectedId)loadTrace();
+  }catch(error){
+    from.push(target);to.pop();showError(error.message);
+  }
+}
+
+document.querySelectorAll(".tool").forEach(button=>button.addEventListener("click",()=>{
+  document.querySelectorAll(".tool").forEach(item=>item.classList.remove("active"));button.classList.add("active");state.tool=button.dataset.tool;state.drawing=null;render();
+}));
+$("create-btn").addEventListener("click",()=>createProject(false));
+$("synthetic-btn").addEventListener("click",()=>createProject(true));
+$("load-project-btn").addEventListener("click",openExistingProject);
+$("analyze-btn").addEventListener("click",analyze);
+$("reset-view-btn").addEventListener("click",resetView);
+$("confidence-filter").addEventListener("input",()=>{$("confidence-value").textContent=Number($("confidence-filter").value).toFixed(2);updateRoiList();});
+$("show-uncertain").addEventListener("change",updateRoiList);
+$("accept-btn").addEventListener("click",()=>patchSelected({status:"accepted"}));
+$("reject-btn").addEventListener("click",()=>patchSelected({status:"rejected"}));
+$("delete-btn").addEventListener("click",()=>patchSelected({visible:0}));
+$("save-roi-btn").addEventListener("click",saveSelected);
+$("trace-refresh").addEventListener("click",loadTrace);
+$("event-save").addEventListener("click",async()=>{
+  if(!state.projectId)return;
+  const start=Number($("stimulus-start").value);
+  try{
+    const payload=await api(`/api/projects/${state.projectId}/events`,{method:"POST",body:JSON.stringify({events:Number.isFinite(start)?[{label:"Stimulus",start_s:start,end_s:null}]:[]})});
+    state.events=payload.events;$("baseline-end").value=Number.isFinite(start)?start.toFixed(3):$("baseline-end").value;render();if(state.selectedId)loadTrace();
+  }catch(error){showError(error.message);}
+});
+$("undo-btn").addEventListener("click",()=>restoreHistory(state.undo,state.redo));
+$("redo-btn").addEventListener("click",()=>restoreHistory(state.redo,state.undo));
+$("export-btn").addEventListener("click",async()=>{
+  const button=$("export-btn"), originalText=button.textContent;
+  try{
+    clearError();button.disabled=true;button.textContent="Building export...";
+    setStatus("Calculating accepted ROI traces",true);
+    const result=await api(`/api/projects/${state.projectId}/export`,{method:"POST",body:"{}"});
+    const link=document.createElement("a");
+    link.href=`${result.download_url}?download=${Date.now()}`;
+    link.download="fluorescence_results.zip";
+    document.body.appendChild(link);link.click();link.remove();
+    setStatus("Export downloaded");
+  }catch(error){showError(error.message);}
+  finally{button.disabled=false;button.textContent=originalText;}
+});
+window.addEventListener("resize",()=>{resizeCanvas();render();});
+Promise.all([loadFiles(),loadProjects()]).catch(error=>showError(error.message));

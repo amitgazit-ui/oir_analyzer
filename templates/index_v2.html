@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>OIR Fluorescence Analyzer</title>
+<style>
+  :root {
+    --bg:#0f1117; --surface:#1a1d27; --surface2:#22263a;
+    --border:#2d3150; --accent:#4f8ef7; --accent2:#2ecc71;
+    --text:#e8eaf0; --muted:#7b82a0; --danger:#e74c3c; --r:12px;
+  }
+  *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
+  body{background:var(--bg);color:var(--text);font-family:"Inter","Segoe UI",system-ui,sans-serif;min-height:100vh;}
+
+  header{background:var(--surface);border-bottom:1px solid var(--border);padding:18px 36px;display:flex;align-items:center;gap:14px;}
+  .logo{width:40px;height:40px;background:linear-gradient(135deg,var(--accent),#7b5ef8);border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:20px;flex-shrink:0;}
+  header h1{font-size:1.3rem;font-weight:700;}
+  header p{font-size:.8rem;color:var(--muted);margin-top:2px;}
+
+  main{max-width:1200px;margin:0 auto;padding:28px 24px 60px;display:flex;flex-direction:column;gap:24px;}
+
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:24px 28px;}
+  .card h2{font-size:1rem;font-weight:600;margin-bottom:16px;}
+
+  /* Step indicators */
+  .steps{display:flex;gap:0;margin-bottom:24px;}
+  .step{flex:1;padding:10px 14px;background:var(--surface2);border:1px solid var(--border);font-size:.82rem;color:var(--muted);text-align:center;cursor:default;transition:all .2s;}
+  .step:first-child{border-radius:8px 0 0 8px;}
+  .step:last-child{border-radius:0 8px 8px 0;}
+  .step.active{background:rgba(79,142,247,.15);border-color:var(--accent);color:var(--accent);font-weight:600;}
+  .step.done{background:rgba(46,204,113,.1);border-color:var(--accent2);color:var(--accent2);}
+  .step .num{display:inline-block;width:20px;height:20px;border-radius:50%;background:var(--border);font-size:.75rem;font-weight:700;line-height:20px;margin-right:6px;}
+  .step.active .num{background:var(--accent);}
+  .step.done .num{background:var(--accent2);}
+
+  /* Upload zone */
+  .drop-zone{border:2px dashed var(--border);border-radius:10px;padding:36px 20px;text-align:center;cursor:pointer;transition:all .2s;background:var(--surface2);}
+  .drop-zone:hover,.drop-zone.over{border-color:var(--accent);background:rgba(79,142,247,.06);}
+  .drop-zone .icon{font-size:2.4rem;display:block;margin-bottom:8px;}
+  .drop-zone p{color:var(--muted);font-size:.88rem;}
+  .drop-zone strong{color:var(--accent);}
+  #file-input{display:none;}
+
+  .row{display:flex;align-items:center;gap:16px;margin-top:14px;flex-wrap:wrap;}
+  .row label{font-size:.85rem;color:var(--muted);display:flex;align-items:center;gap:8px;}
+  .row input[type=number]{width:88px;background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 10px;color:var(--text);font-size:.88rem;}
+  .row input[type=number]:focus{outline:none;border-color:var(--accent);}
+
+  /* Buttons */
+  .btn{border:none;border-radius:8px;padding:10px 22px;font-size:.9rem;font-weight:600;cursor:pointer;transition:opacity .15s,transform .1s;display:inline-flex;align-items:center;gap:7px;}
+  .btn:disabled{opacity:.4;cursor:not-allowed;}
+  .btn:active:not(:disabled){transform:scale(.97);}
+  .btn-primary{background:linear-gradient(135deg,var(--accent),#7b5ef8);color:#fff;margin-left:auto;}
+  .btn-success{background:linear-gradient(135deg,var(--accent2),#27ae60);color:#fff;}
+  .btn-outline{background:var(--surface2);border:1px solid var(--border);color:var(--text);}
+  .btn-danger{background:rgba(231,76,60,.15);border:1px solid rgba(231,76,60,.4);color:#ff8080;}
+
+  /* Image marking area */
+  .marking-area{display:none;flex-direction:column;gap:16px;}
+  .marking-area.visible{display:flex;}
+
+  .img-wrap{position:relative;display:inline-block;cursor:crosshair;border-radius:8px;overflow:hidden;border:2px solid var(--border);}
+  .img-wrap img{display:block;max-width:100%;max-height:520px;width:auto;}
+  .marker{position:absolute;width:22px;height:22px;border-radius:50%;border:2px solid white;transform:translate(-50%,-50%);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:white;pointer-events:none;box-shadow:0 0 6px rgba(0,0,0,.7);}
+  .marker.axon{border-radius:4px;transform:translate(-50%,-50%) rotate(45deg);}
+  .marker.axon span{transform:rotate(-45deg);}
+  .pair-line{position:absolute;height:2px;transform-origin:0 50%;pointer-events:none;opacity:.8;box-shadow:0 0 4px rgba(0,0,0,.8);}
+
+  .hint-box{background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:12px 16px;font-size:.84rem;color:var(--muted);display:flex;align-items:center;gap:10px;}
+
+  .neuron-list{display:flex;flex-wrap:wrap;gap:8px;margin-top:4px;}
+  .neuron-tag{padding:5px 12px;border-radius:20px;font-size:.8rem;font-weight:600;display:flex;align-items:center;gap:6px;}
+  .neuron-tag .dot{width:10px;height:10px;border-radius:50%;}
+
+  /* Status */
+  .status{display:none;align-items:center;gap:12px;background:var(--surface);border:1px solid var(--border);border-radius:var(--r);padding:16px 22px;font-size:.9rem;}
+  .status.visible{display:flex;}
+  .spinner{width:20px;height:20px;border:3px solid var(--border);border-top-color:var(--accent);border-radius:50%;animation:spin .7s linear infinite;flex-shrink:0;}
+  @keyframes spin{to{transform:rotate(360deg);}}
+
+  .error{display:none;background:rgba(231,76,60,.1);border:1px solid rgba(231,76,60,.35);border-radius:var(--r);padding:14px 20px;font-size:.88rem;color:#ff8080;gap:8px;align-items:flex-start;}
+  .error.visible{display:flex;}
+
+  /* Results */
+  #results{display:none;flex-direction:column;gap:22px;}
+  #results.visible{display:flex;}
+
+  .stats-row{display:flex;flex-wrap:wrap;gap:12px;}
+  .stat{background:var(--surface2);border:1px solid var(--border);border-radius:10px;padding:14px 18px;min-width:140px;}
+  .stat .lbl{font-size:.75rem;color:var(--muted);text-transform:uppercase;letter-spacing:.5px;}
+  .stat .val{font-size:1.4rem;font-weight:700;margin-top:3px;}
+
+  .img-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;}
+  .img-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);overflow:hidden;}
+  .img-card .hdr{padding:10px 16px;border-bottom:1px solid var(--border);font-size:.86rem;font-weight:600;display:flex;justify-content:space-between;align-items:center;}
+  .img-card img{width:100%;display:block;}
+  .img-card .foot{padding:8px 12px;}
+
+  .graph-card{background:var(--surface);border:1px solid var(--border);border-radius:var(--r);overflow:hidden;}
+  .graph-card .hdr{padding:12px 18px;border-bottom:1px solid var(--border);font-size:.9rem;font-weight:600;display:flex;justify-content:space-between;align-items:center;}
+  .graph-card img{width:100%;display:block;}
+  .graph-card .foot{padding:10px 16px;display:flex;gap:10px;}
+
+  .dl-row{display:flex;justify-content:flex-end;}
+  .btn-dl{background:var(--surface2);border:1px solid var(--border);border-radius:7px;padding:6px 14px;font-size:.8rem;color:var(--text);cursor:pointer;text-decoration:none;transition:background .15s;}
+  .btn-dl:hover{background:var(--border);}
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo">🔬</div>
+  <div>
+    <h1>OIR Fluorescence Analyzer</h1>
+    <p>Separate soma and axon ΔF/F · Propagation timing · Multi-neuron support</p>
+  </div>
+</header>
+
+<main>
+
+  <!-- Step indicators -->
+  <div class="steps">
+    <div class="step active" id="step1"><span class="num">1</span>Upload File</div>
+    <div class="step" id="step2"><span class="num">2</span>Mark Neurons</div>
+    <div class="step" id="step3"><span class="num">3</span>Results</div>
+  </div>
+
+  <!-- Upload card -->
+  <div class="card" id="upload-card">
+    <h2>Upload Olympus Image File</h2>
+    <div class="drop-zone" id="drop-zone">
+      <span class="icon">📂</span>
+      <p>Drag &amp; drop <strong>.oir / .oib / .oif / .tif</strong> here</p>
+      <p style="margin-top:5px">or <strong>click to browse</strong></p>
+    </div>
+    <input type="file" id="file-input" accept=".oir,.oib,.oif,.tif,.tiff"/>
+    <div class="row">
+      <label>Frame interval (s): <input type="number" id="frame-interval" value="1.0" min="0.001" step="0.1"/></label>
+      <button class="btn btn-primary" id="btn-upload" disabled>▶ Load File</button>
+    </div>
+  </div>
+
+  <!-- Mark neurons card -->
+  <div class="card marking-area" id="mark-card">
+    <h2>Mark Soma and Distal Axon / Synapse</h2>
+    <div class="hint-box">
+      Click the <strong>soma</strong>, then click the distal <strong>axon or synaptic end</strong> that belongs to it. They are detected and measured as separate ROIs.
+    </div>
+
+    <div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap;align-items:center;">
+      <button class="btn btn-danger" id="btn-undo" disabled>↩ Undo last</button>
+      <button class="btn btn-outline" id="btn-clear">✕ Clear all</button>
+      <div class="neuron-list" id="neuron-list"></div>
+      <button class="btn btn-success" id="btn-analyze" disabled style="margin-left:auto;">⚡ Analyze</button>
+    </div>
+
+    <div style="margin-top:16px;text-align:center;">
+      <div class="img-wrap" id="img-wrap">
+        <img id="preview-img" src="" alt="Mean projection"/>
+      </div>
+    </div>
+  </div>
+
+  <!-- Status -->
+  <div class="status" id="status"><div class="spinner"></div><span id="status-txt">Processing…</span></div>
+  <div class="error" id="error-box"><span>⚠️</span><span id="error-txt"></span></div>
+
+  <!-- Results -->
+  <div id="results">
+
+    <div class="stats-row" id="stats-row"></div>
+
+    <div class="img-grid">
+      <div class="img-card">
+        <div class="hdr"><span>🔍 Segmented ROIs</span></div>
+        <img id="overlay-img" src="" alt="ROI overlay"/>
+        <div class="foot"><a class="btn-dl" id="dl-overlay" href="#" download="roi_overlay.png">⬇ PNG</a></div>
+      </div>
+    </div>
+
+    <div class="graph-card">
+      <div class="hdr">
+        <span>📈 Fluorescence Graphs</span>
+        <a class="btn-dl" id="dl-graphs" href="#" download="graphs.png">⬇ PNG</a>
+      </div>
+      <img id="graphs-img" src="" alt="Graphs"/>
+      <div class="foot">
+        <a class="btn-dl" id="dl-xlsx" href="#" download="fluorescence_data.xlsx">⬇ Excel (.xlsx)</a>
+      </div>
+    </div>
+
+    <div class="dl-row">
+      <a class="btn btn-success" id="dl-zip" href="#" download="results.zip">⬇ Download All (ZIP)</a>
+    </div>
+
+  </div>
+
+</main>
+
+<script>
+const COLORS = ["#4f8ef7","#2ecc71","#e74c3c","#f39c12","#9b59b6","#1abc9c","#e67e22","#3498db","#ff6b9d","#00d2d3"];
+
+let sessionId = null;
+let neurons = [];   // [{soma: {x, y}, axon: {x, y}}]
+let pendingSoma = null;
+let imgNatW = 1, imgNatH = 1;
+
+const dropZone    = document.getElementById("drop-zone");
+const fileInput   = document.getElementById("file-input");
+const btnUpload   = document.getElementById("btn-upload");
+const markCard    = document.getElementById("mark-card");
+const previewImg  = document.getElementById("preview-img");
+const imgWrap     = document.getElementById("img-wrap");
+const btnUndo     = document.getElementById("btn-undo");
+const btnClear    = document.getElementById("btn-clear");
+const btnAnalyze  = document.getElementById("btn-analyze");
+const neuronList  = document.getElementById("neuron-list");
+const statusEl    = document.getElementById("status");
+const statusTxt   = document.getElementById("status-txt");
+const errorBox    = document.getElementById("error-box");
+const errorTxt    = document.getElementById("error-txt");
+const resultsEl   = document.getElementById("results");
+
+let selectedFile = null;
+dropZone.addEventListener("click", () => fileInput.click());
+dropZone.addEventListener("dragover", e => { e.preventDefault(); dropZone.classList.add("over"); });
+dropZone.addEventListener("dragleave", () => dropZone.classList.remove("over"));
+dropZone.addEventListener("drop", e => { e.preventDefault(); dropZone.classList.remove("over"); if(e.dataTransfer.files[0]) setFile(e.dataTransfer.files[0]); });
+fileInput.addEventListener("change", () => { if(fileInput.files[0]) setFile(fileInput.files[0]); });
+
+function setFile(f) {
+  selectedFile = f;
+  dropZone.querySelector("p").textContent = f.name;
+  btnUpload.disabled = false;
+}
+
+btnUpload.addEventListener("click", async () => {
+  if (!selectedFile) return;
+  show(statusEl); statusTxt.textContent = "Loading image stack…";
+  hide(errorBox); btnUpload.disabled = true;
+  const fd = new FormData();
+  fd.append("file", selectedFile);
+  try {
+    const res = await fetch("/upload", { method:"POST", body:fd });
+    const data = await res.json();
+    if (data.error) { showErr(data.error); return; }
+    sessionId = data.session_id;
+    previewImg.src = "data:image/png;base64," + data.image_b64;
+    imgNatW = data.width; imgNatH = data.height;
+    markCard.classList.add("visible");
+    document.getElementById("upload-card").style.opacity = ".5";
+    document.getElementById("upload-card").style.pointerEvents = "none";
+    setStep(2);
+  } catch(e) { showErr(e.message); }
+  finally { hide(statusEl); btnUpload.disabled = false; }
+});
+
+// Each neuron is marked with two clicks: soma, then axon.
+imgWrap.addEventListener("click", e => {
+  if (!sessionId) return;
+  const rect = previewImg.getBoundingClientRect();
+  const nx = (e.clientX - rect.left) / rect.width;
+  const ny = (e.clientY - rect.top)  / rect.height;
+  if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+  if (!pendingSoma) {
+    pendingSoma = { x: nx, y: ny };
+    addMarker(nx, ny, neurons.length + 1, "soma");
+  } else {
+    neurons.push({ soma: pendingSoma, axon: { x: nx, y: ny } });
+    addPairLine(pendingSoma, { x: nx, y: ny }, neurons.length);
+    addMarker(nx, ny, neurons.length, "axon");
+    pendingSoma = null;
+  }
+  updateNeuronList();
+});
+
+function addMarker(nx, ny, idx, type) {
+  const dot = document.createElement("div");
+  dot.className = "marker " + type;
+  dot.style.left = (nx * 100) + "%";
+  dot.style.top  = (ny * 100) + "%";
+  dot.style.background = COLORS[(idx-1) % COLORS.length];
+  dot.innerHTML = `<span>${type === "soma" ? "S" : "A"}${idx}</span>`;
+  dot.dataset.idx = idx;
+  dot.dataset.type = type;
+  imgWrap.appendChild(dot);
+}
+
+function addPairLine(start, end, idx) {
+  const dx = (end.x - start.x) * 100;
+  const dy = (end.y - start.y) * 100;
+  const line = document.createElement("div");
+  line.className = "pair-line";
+  line.dataset.idx = idx;
+  line.style.left = (start.x * 100) + "%";
+  line.style.top = (start.y * 100) + "%";
+  line.style.width = Math.hypot(
+    dx * previewImg.clientWidth / 100,
+    dy * previewImg.clientHeight / 100
+  ) + "px";
+  line.style.transform = `rotate(${Math.atan2(
+    dy * previewImg.clientHeight,
+    dx * previewImg.clientWidth
+  )}rad)`;
+  line.style.background = COLORS[(idx - 1) % COLORS.length];
+  imgWrap.insertBefore(line, imgWrap.querySelector(".marker"));
+}
+
+function updateNeuronList() {
+  neuronList.innerHTML = "";
+  neurons.forEach((_, i) => {
+    const tag = document.createElement("div");
+    tag.className = "neuron-tag";
+    tag.innerHTML = `<div class="dot" style="background:${COLORS[i%COLORS.length]}"></div>Neuron ${i+1}: separate soma + axon ROIs`;
+    neuronList.appendChild(tag);
+  });
+  if (pendingSoma) {
+    const tag = document.createElement("div");
+    tag.className = "neuron-tag";
+    tag.innerHTML = `<div class="dot" style="background:${COLORS[neurons.length%COLORS.length]}"></div>Neuron ${neurons.length+1}: select axon`;
+    neuronList.appendChild(tag);
+  }
+  btnUndo.disabled    = neurons.length === 0 && !pendingSoma;
+  btnClear.disabled   = neurons.length === 0 && !pendingSoma;
+  btnAnalyze.disabled = neurons.length === 0 || pendingSoma !== null;
+}
+
+btnUndo.addEventListener("click", () => {
+  const markers = imgWrap.querySelectorAll(".marker");
+  if (!markers.length) return;
+  if (pendingSoma) {
+    pendingSoma = null;
+    markers[markers.length - 1].remove();
+  } else {
+    neurons.pop();
+    markers[markers.length - 1].remove();
+    markers[markers.length - 2].remove();
+    const lines = imgWrap.querySelectorAll(".pair-line");
+    lines[lines.length - 1].remove();
+  }
+  updateNeuronList();
+});
+
+btnClear.addEventListener("click", () => {
+  neurons = [];
+  pendingSoma = null;
+  imgWrap.querySelectorAll(".marker,.pair-line").forEach(m => m.remove());
+  updateNeuronList();
+});
+
+btnAnalyze.addEventListener("click", async () => {
+  if (!neurons.length || pendingSoma || !sessionId) return;
+  show(statusEl); statusTxt.textContent = `Segmenting ${neurons.length} neuron(s) and measuring fluorescence…`;
+  hide(errorBox); hide(resultsEl); btnAnalyze.disabled = true;
+
+  try {
+    const res = await fetch("/analyze", {
+      method: "POST",
+      headers: { "Content-Type":"application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        neurons,
+        frame_interval: parseFloat(document.getElementById("frame-interval").value) || 1.0
+      })
+    });
+    const data = await res.json();
+    if (data.error) { showErr(data.error); return; }
+    populateResults(data);
+    setStep(3);
+  } catch(e) { showErr(e.message); }
+  finally { hide(statusEl); btnAnalyze.disabled = false; }
+});
+
+function populateResults(d) {
+  // Stats per neuron
+  const statsRow = document.getElementById("stats-row");
+  statsRow.innerHTML = "";
+  d.neuron_stats.forEach((s, i) => {
+    const col = d.colors[i] || COLORS[i % COLORS.length];
+    statsRow.innerHTML += `
+      <div class="stat">
+        <div class="lbl" style="color:${col}">Neuron ${i+1}</div>
+        <div class="val" style="color:${col}">${s.peak_delay_s.toFixed(3)} s</div>
+        <div style="font-size:.75rem;color:var(--muted);margin-top:2px">
+          Axon peak delay<br>
+          Soma peak ${s.soma_max_df.toFixed(3)} · Axon peak ${s.axon_max_df.toFixed(3)}
+        </div>
+      </div>`;
+  });
+
+  document.getElementById("overlay-img").src = "data:image/png;base64," + d.overlay_b64;
+  document.getElementById("graphs-img").src  = "data:image/png;base64," + d.graphs_b64;
+
+  const jid = d.job_id;
+  document.getElementById("dl-overlay").href = `/download/${jid}/02_roi_overlay.png`;
+  document.getElementById("dl-graphs").href  = `/download/${jid}/03_graphs.png`;
+  document.getElementById("dl-xlsx").href    = `/download/${jid}/04_data.xlsx`;
+  document.getElementById("dl-zip").href     = `/download/${jid}/results.zip`;
+
+  show(resultsEl);
+  resultsEl.scrollIntoView({ behavior:"smooth", block:"start" });
+}
+
+function setStep(n) {
+  ["step1","step2","step3"].forEach((id,i) => {
+    const el = document.getElementById(id);
+    el.className = "step" + (i+1 < n ? " done" : i+1 === n ? " active" : "");
+  });
+}
+function show(el) { el.classList.add("visible"); }
+function hide(el) { el.classList.remove("visible"); }
+function showErr(msg) { errorTxt.textContent = msg; show(errorBox); }
+</script>
+</body>
+</html>

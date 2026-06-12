@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Neural Fluorescence Pipeline</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='pipeline.css') }}">
+</head>
+<body>
+  <header>
+    <div>
+      <p class="eyebrow">OIR ANALYSIS</p>
+      <h1>Neural Fluorescence Pipeline</h1>
+      <p>Automatic soma, axon, and synaptic-candidate detection with editable ROIs.</p>
+    </div>
+    <div class="header-actions">
+      <span id="status-pill" class="pill">Ready</span>
+      <button id="export-btn" class="button secondary" disabled title="Exports accepted, visible ROIs">Export results</button>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel setup-panel">
+      <div class="section-title">
+        <div>
+          <span class="step">01</span>
+          <h2>Recording</h2>
+        </div>
+        <button id="synthetic-btn" class="button ghost">Create synthetic test</button>
+      </div>
+      <div class="setup-grid">
+        <label>
+          Available OIR recording
+          <select id="file-select"><option>Loading recordings...</option></select>
+        </label>
+        <label>
+          Project name
+          <input id="project-name" type="text" placeholder="Defaults to recording name">
+        </label>
+        <label>
+          Channel
+          <input id="channel" type="number" value="0" min="0">
+        </label>
+        <label>
+          Z plane
+          <input id="z-index" type="number" value="0" min="0">
+        </label>
+        <button id="create-btn" class="button primary">Import recording</button>
+      </div>
+      <div class="existing-project-row">
+        <label>
+          Existing project
+          <select id="project-select"><option>Loading projects...</option></select>
+        </label>
+        <button id="load-project-btn" class="button secondary">Load project</button>
+      </div>
+      <div id="project-summary" class="summary hidden"></div>
+      <div id="error-box" class="error hidden"></div>
+    </section>
+
+    <section id="workspace" class="workspace hidden">
+      <aside class="panel tools-panel">
+        <div class="next-steps">
+          <strong>After importing</strong>
+          <span>1. Detect structures</span>
+          <span>2. Select, correct, and accept ROIs</span>
+          <span>3. Check each selected ROI's trace below the image</span>
+          <span>4. Export results when review is finished</span>
+        </div>
+        <div class="section-title">
+          <div><span class="step">02</span><h2>Review</h2></div>
+          <button id="analyze-btn" class="button primary">Detect structures</button>
+        </div>
+
+        <div class="tool-grid" role="toolbar">
+          <button data-tool="select" class="tool active">Select</button>
+          <button data-tool="ellipse" class="tool">Ellipse</button>
+          <button data-tool="polygon" class="tool">Polygon</button>
+          <button data-tool="polyline" class="tool">Axon path</button>
+          <button data-tool="brush" class="tool">Brush</button>
+          <button data-tool="pan" class="tool">Pan</button>
+        </div>
+        <p class="microcopy">Double-click finishes polygon or axon paths. Mouse wheel zooms. Drag selected ROIs to move them.</p>
+
+        <div class="field-row">
+          <label>Show confidence ≥ <strong id="confidence-value">0.72</strong>
+            <input id="confidence-filter" type="range" min="0" max="1" value="0.72" step="0.01">
+          </label>
+          <label class="check"><input id="show-uncertain" type="checkbox"> Include uncertain</label>
+        </div>
+
+        <div class="roi-actions">
+          <select id="roi-class">
+            <option value="soma">Soma</option>
+            <option value="axon">Axon</option>
+            <option value="axon_segment">Axon segment</option>
+            <option value="punctum">Synaptic candidate</option>
+            <option value="unknown">Unknown</option>
+          </select>
+          <input id="roi-label" type="text" placeholder="ROI label">
+          <div class="button-row">
+            <button id="accept-btn" class="button accept" disabled>Accept</button>
+            <button id="reject-btn" class="button danger" disabled>Reject</button>
+            <button id="save-roi-btn" class="button secondary" disabled>Save edit</button>
+          </div>
+          <div class="button-row">
+            <button id="undo-btn" class="button ghost" disabled>Undo</button>
+            <button id="redo-btn" class="button ghost" disabled>Redo</button>
+            <button id="delete-btn" class="button ghost" disabled>Hide</button>
+          </div>
+        </div>
+
+        <div class="roi-list-header">
+          <h3>ROIs</h3>
+          <span id="roi-count">0</span>
+        </div>
+        <div id="roi-list" class="roi-list"></div>
+      </aside>
+
+      <section class="viewer-column">
+        <div class="panel viewer-panel">
+          <div class="viewer-header">
+            <div>
+              <h2 id="viewer-title">Mean registered projection</h2>
+              <p id="viewer-meta"></p>
+            </div>
+            <button id="reset-view-btn" class="button ghost">Reset view</button>
+          </div>
+          <div id="canvas-wrap">
+            <canvas id="roi-canvas"></canvas>
+          </div>
+          <div class="legend">
+            <span><i class="soma"></i>Soma</span>
+            <span><i class="axon"></i>Axon</span>
+            <span><i class="punctum"></i>Synaptic candidate</span>
+            <span><i class="unknown"></i>Embedded/unknown</span>
+          </div>
+        </div>
+
+        <div class="panel trace-panel">
+          <div class="section-title">
+            <div><span class="step">03</span><h2>Fluorescence trace</h2></div>
+            <div class="trace-options">
+              <label>Background
+                <select id="background-method">
+                  <option value="local">Local ring</option>
+                  <option value="global">Global</option>
+                </select>
+              </label>
+              <label>Baseline start <input id="baseline-start" type="number" step="0.001"></label>
+              <label>Baseline end <input id="baseline-end" type="number" step="0.001"></label>
+              <label>Stimulus start <input id="stimulus-start" type="number" step="0.001"></label>
+              <button id="event-save" class="button ghost">Save event</button>
+              <button id="trace-refresh" class="button ghost">Recalculate</button>
+            </div>
+          </div>
+          <canvas id="trace-canvas" height="220"></canvas>
+          <div id="trace-stats" class="trace-stats">Select an ROI to calculate its trace.</div>
+        </div>
+      </section>
+    </section>
+  </main>
+  <script src="{{ url_for('static', filename='pipeline.js') }}"></script>
+</body>
+</html>
