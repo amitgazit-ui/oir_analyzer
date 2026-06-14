@@ -7,37 +7,43 @@ This is an independent Flask application. It does not modify or depend on
 
 ```bash
 source .venv/bin/activate
+pip install python-pptx
 python app_pipeline.py
 ```
 
 Open `http://127.0.0.1:5055`.
 
-The application lists recordings under `OIR_DATA_ROOTS`. The default is the
-current experiment directory, whose name includes a trailing space:
+The application lists recordings under `OIR_DATA_ROOTS`. By default it reads
+recordings from this location:
 
 ```text
 /Users/amitgazit/Desktop/cAMP/02 Experiments/confocal 
 ```
 
-Use `OIR_DATA_ROOTS` with the platform path separator to allow other roots.
+The local `confocal ` folder name includes a trailing space. Use
+`OIR_DATA_ROOTS` with the platform path separator to override the default roots.
+Recordings inside its date subfolders are included.
 Projects are stored under `instance/oir_pipeline/`. Source OIR files are never
 modified or copied.
 
 ## Workflow
 
 1. Import an OIR recording or create the deterministic synthetic test movie.
-2. Run detection to register frames and propose soma, axon, 5 um axon-segment,
-   and synaptic-candidate ROIs.
-3. Review candidates in the browser. Low-confidence candidates are hidden until
-   `Include uncertain` is enabled.
-4. Inspect raw, background-corrected, optional bleach-corrected, and delta-F/F
-   traces.
-5. Export project JSON, ROI metadata, long-form CSV, wide raw and dF/F CSVs,
-   Excel, overlay, and QC. The Excel workbook includes combined trace charts
-   and an axon-segment response-versus-distance chart. Trace tables contain
-   accepted, visible ROIs only; ROI metadata retains all candidates and review
-   states. The axon profile uses paired distance/peak post-stimulation dF/F
-   columns and one connected line per axon.
+2. Run detection to register frames and propose soma and axon ROIs.
+3. Review candidates and draw stimulation areas with the `Stim area` tag.
+   Olympus stimulation regions embedded in OIR metadata are imported
+   automatically when available.
+4. Accept the Soma, Axon, and Stim ROIs that should appear in results. Each ROI
+   keeps one color across the image overlay, Excel charts, and PNG graphs.
+5. Use `Save current ROI layout` for repeated recordings at the same field of
+   view. On another recording, choose the saved layout and click
+   `Apply layout to this recording`; copied ROIs remain movable and editable.
+6. Export a compact ZIP containing `fluorescence_results.xlsx`,
+   `roi_overlay.png`, `raw_f_graph.png`, and `dff_graph.png`.
+
+If a cached Zarr chunk becomes unreadable, the trace panel shows
+`Repair cached movie`. This rebuilds the local movie cache from the original
+recording, recalculates registration, and preserves all ROI annotations.
 
 Suite2p is not installed or executed. The native axon detector uses multiscale
 ridge enhancement, activity weighting, skeletonization, and branch filtering.
@@ -58,10 +64,11 @@ Use the `Existing project` selector to resume a saved review without importing
 or detecting again. The prepared blind evaluation project is named
 `BLIND EVALUATION - exp010 tuned detector`.
 
+Presentation traces contain accepted, visible Soma, Axon, and Stim ROIs only.
 Wide trace column names contain the ROI class, displayed label, and database
-ROI ID. The `Trace Map` sheet provides the same mapping explicitly. Trace
-charts use red palettes for somas, blue palettes for axons/neurites, and orange
-palettes for synaptic candidates.
+ROI ID. The `Trace Map` sheet provides the same mapping and ROI color
+explicitly. Presentation ROIs use a shared high-contrast palette so adjacent
+soma, axon, and stimulation traces are easier to distinguish.
 
 ## Tests
 

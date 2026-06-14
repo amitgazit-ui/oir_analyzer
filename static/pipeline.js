@@ -11,7 +11,8 @@ const state = {
   drawing: null,
   dragging: null,
   undo: [],
-  redo: []
+  redo: [],
+  layouts: []
 };
 
 const $ = id => document.getElementById(id);
@@ -19,7 +20,9 @@ const canvas = $("roi-canvas");
 const ctx = canvas.getContext("2d");
 const traceCanvas = $("trace-canvas");
 const traceCtx = traceCanvas.getContext("2d");
-const colors = { soma:"#27d3a2", axon:"#55a7ff", axon_segment:"#8bc5ff", punctum:"#ffb84d", unknown:"#c987ff" };
+const presentationClasses = new Set(["soma","axon","stim"]);
+const colors = { soma:"#E41A1C", axon:"#377EB8", stim:"#984EA3", unknown:"#756BB1" };
+const roiColor = roi => roi?.color || colors[roi?.class_name] || colors.unknown;
 
 function setStatus(text, busy=false) {
   $("status-pill").textContent = text;
@@ -37,21 +40,41 @@ async function api(url, options={}) {
     ...options
   });
   const data = response.headers.get("content-type")?.includes("json") ? await response.json() : null;
-  if (!response.ok) throw new Error(data?.error || `Request failed (${response.status})`);
+  if (!response.ok) {
+    const error=new Error(data?.error || `Request failed (${response.status})`);
+    error.data=data;error.status=response.status;
+    throw error;
+  }
   return data;
 }
 
 async function loadFiles() {
   const data = await api("/api/files");
-  $("file-select").innerHTML = data.files.map(file =>
-    `<option value="${escapeHtml(file.path)}">${escapeHtml(file.name)} · ${formatBytes(file.size_bytes)}</option>`
-  ).join("");
+  $("file-select").innerHTML = data.files.length
+    ? data.files.map(file =>
+        `<option value="${escapeHtml(file.path)}">${escapeHtml(file.name)} · ${formatBytes(file.size_bytes)}</option>`
+      ).join("")
+    : `<option value="" disabled>No recordings found</option>`;
+  $("create-btn").disabled = !data.files.length;
+  if (!data.files.length) {
+    throw new Error(`No recordings found under ${data.roots.join(", ")}`);
+  }
 }
 async function loadProjects() {
   const data=await api("/api/projects");
   $("project-select").innerHTML=data.projects.map(project=>
     `<option value="${project.id}">${escapeHtml(project.name)} · ${escapeHtml(project.status)} · ${escapeHtml(project.id)}</option>`
   ).join("");
+  return data.projects;
+}
+async function loadLayouts() {
+  const data=await api("/api/roi-layouts");
+  state.layouts=data.layouts || [];
+  $("layout-select").innerHTML=state.layouts.length
+    ? state.layouts.map(layout=>`<option value="${layout.id}">${escapeHtml(layout.name)} · ${layout.width}×${layout.height}</option>`).join("")
+    : `<option value="">No saved layouts</option>`;
+  $("apply-layout-btn").disabled=!state.projectId || !state.layouts.length;
+  return state.layouts;
 }
 async function openExistingProject(){
   const projectId=$("project-select").value;if(!projectId)return;
@@ -71,13 +94,37 @@ function escapeHtml(text) {
 async function createProject(synthetic=false) {
   clearError(); setStatus(synthetic ? "Generating synthetic movie" : "Importing OIR", true);
   $("create-btn").disabled = true; $("synthetic-btn").disabled = true;
+  const sourcePath=$("file-select").value;
+  const originalLabel=$("create-btn").textContent;
+  const started=Date.now();
+  let importTimer=null;
+  if(!synthetic){
+    const projects=await loadProjects();
+    const existing=projects.find(project=>
+      project.source_path===sourcePath && ["ready","review"].includes(project.status)
+    );
+    if(existing){
+      $("project-select").value=existing.id;
+      await openExistingProject();
+      setStatus("Loaded existing import");
+      $("create-btn").disabled=false; $("synthetic-btn").disabled=false;
+      return;
+    }
+    $("project-summary").classList.remove("hidden");
+    $("project-summary").textContent="Reading the OIR directly from disk. Large recordings can take a minute; keep this page open.";
+    importTimer=setInterval(()=>{
+      const seconds=Math.floor((Date.now()-started)/1000);
+      $("create-btn").textContent=`Importing… ${seconds}s`;
+      setStatus(`Importing OIR · ${seconds}s`,true);
+    },1000);
+  }
   try {
     const payload = synthetic
       ? await api("/api/projects/synthetic", { method:"POST", body:JSON.stringify({seed:7}) })
       : await api("/api/projects", {
           method:"POST",
           body:JSON.stringify({
-            source_path:$("file-select").value,
+            source_path:sourcePath,
             name:$("project-name").value || null,
             channel:Number($("channel").value),
             z_index:Number($("z-index").value)
@@ -85,8 +132,23 @@ async function createProject(synthetic=false) {
         });
     await loadProject(payload);
     await loadProjects();
-  } catch (error) { showError(error.message); }
-  finally { $("create-btn").disabled = false; $("synthetic-btn").disabled = false; }
+  } catch (error) {
+    const projects=await loadProjects();
+    const recovered=projects.find(project=>
+      project.source_path===sourcePath && ["ready","review"].includes(project.status)
+    );
+    if(recovered){
+      $("project-select").value=recovered.id;
+      await openExistingProject();
+      setStatus("Import completed");
+    }else{
+      showError(error.message);
+    }
+  } finally {
+    if(importTimer)clearInterval(importTimer);
+    $("create-btn").textContent=originalLabel;
+    $("create-btn").disabled = false; $("synthetic-btn").disabled = false;
+  }
 }
 
 async function loadProject(payload) {
@@ -96,13 +158,17 @@ async function loadProject(payload) {
   const learnedThreshold=Number(state.project.parameters?.high_confidence ?? .72);
   $("confidence-filter").value=learnedThreshold;
   $("confidence-value").textContent=learnedThreshold.toFixed(2);
-  const detectionComplete=state.project.status==="review" && state.rois.some(roi=>roi.source==="automatic");
+  const detectionComplete=state.project.status==="review" && state.rois.some(roi=>presentationClasses.has(roi.class_name));
   $("analyze-btn").disabled=detectionComplete;
   $("analyze-btn").textContent=detectionComplete?"Detection complete":"Detect structures";
   $("workspace").classList.remove("hidden"); $("export-btn").disabled = false;
+  $("repair-cache-btn").classList.add("hidden");
   $("project-summary").classList.remove("hidden");
   $("project-summary").textContent = `${state.project.name} · ${state.recording.frames} frames · ${state.recording.width}×${state.recording.height} · ${state.recording.pixel_size_um.toFixed(4)} µm/pixel · Next: click Detect structures in the Review panel below.`;
   $("viewer-meta").textContent = `${state.recording.frames} frames · ${state.recording.dtype || state.project.metadata.dtype}`;
+  $("layout-name").value=`${state.project.name} ROI layout`;
+  $("save-layout-btn").disabled=false;
+  $("apply-layout-btn").disabled=!state.layouts.length;
   const baselineEnd = state.events.length ? state.events[0].start_s :
     state.recording.timestamps_s[Math.max(1, Math.floor(state.recording.frames * .2))];
   $("baseline-start").value = state.recording.timestamps_s[0].toFixed(3);
@@ -123,7 +189,7 @@ async function analyze() {
     setStatus(`Review ${state.rois.length} ROIs`);
   } catch (error) { showError(error.message); }
   finally {
-    const complete=state.project?.status==="review" && state.rois.some(roi=>roi.source==="automatic");
+    const complete=state.project?.status==="review" && state.rois.some(roi=>presentationClasses.has(roi.class_name));
     $("analyze-btn").disabled=complete;
     $("analyze-btn").textContent=complete?"Detection complete":"Detect structures";
   }
@@ -154,7 +220,11 @@ function imageToScreen(point) {
 function visibleRois() {
   const threshold = Number($("confidence-filter").value);
   const uncertain = $("show-uncertain").checked;
-  return state.rois.filter(roi => roi.visible && (uncertain || roi.confidence >= threshold));
+  return state.rois.filter(roi =>
+    presentationClasses.has(roi.class_name) &&
+    roi.visible &&
+    (uncertain || roi.confidence >= threshold)
+  );
 }
 function render() {
   const rect = canvas.getBoundingClientRect();
@@ -168,7 +238,7 @@ function render() {
     if (roi.id !== state.selectedId) {
       drawGeometry(
         roi.geometry,
-        colors[roi.class_name] || colors.unknown,
+        roiColor(roi),
         false,
         roi.status,
         selected ? .25 : 1
@@ -176,7 +246,7 @@ function render() {
     }
   }
   if(selected){
-    drawGeometry(selected.geometry,colors[selected.class_name]||colors.unknown,true,selected.status,1);
+    drawGeometry(selected.geometry,roiColor(selected),true,selected.status,1);
     drawSelectedLabel(selected);
   }
   if (state.drawing) drawGeometry(state.drawing.geometry, "#ffffff", true, "drawing");
@@ -355,7 +425,7 @@ function updateSelectionControls() {
 function updateRoiList() {
   const rois=visibleRois(); $("roi-count").textContent=rois.length;
   $("roi-list").innerHTML=rois.map(roi=>`<div class="roi-item ${roi.id===state.selectedId?"selected":""} ${roi.status}" data-id="${roi.id}">
-    <span class="roi-dot" style="background:${colors[roi.class_name]||colors.unknown}"></span>
+    <span class="roi-dot" style="background:${roiColor(roi)}"></span>
     <span class="roi-name">${escapeHtml(roi.label)} <small>${escapeHtml(roi.id)}</small></span>
     <span class="confidence">${roi.confidence.toFixed(2)}</span>
     <button class="roi-delete" data-delete-id="${roi.id}" title="Delete ROI" aria-label="Delete ${escapeHtml(roi.label)}">×</button></div>`).join("");
@@ -400,7 +470,12 @@ async function loadTrace() {
     const params=new URLSearchParams({background:$("background-method").value,baseline_start:$("baseline-start").value,baseline_end:$("baseline-end").value});
     const response=await api(`/api/projects/${state.projectId}/rois/${state.selectedId}/trace?${params}`);
     drawTrace(response.data); setStatus("Review");
-  } catch(error){showError(error.message);}
+  } catch(error){
+    if(error.data?.code==="cache_corrupt"){
+      $("repair-cache-btn").classList.remove("hidden");
+    }
+    showError(error.message);
+  }
 }
 function drawTrace(data) {
   const rect=traceCanvas.getBoundingClientRect(), ratio=window.devicePixelRatio||1;
@@ -413,7 +488,8 @@ function drawTrace(data) {
   const ymin=Math.min(...finiteY), ymax=Math.max(...finiteY), span=Math.max(ymax-ymin,.01);
   traceCtx.strokeStyle="#d8e0df"; traceCtx.lineWidth=1;
   for(let i=0;i<=4;i++){const py=pad.t+h*i/4;traceCtx.beginPath();traceCtx.moveTo(pad.l,py);traceCtx.lineTo(pad.l+w,py);traceCtx.stroke();}
-  traceCtx.strokeStyle="#087f76";traceCtx.lineWidth=2;traceCtx.beginPath();
+  const selected=state.rois.find(roi=>roi.id===state.selectedId);
+  traceCtx.strokeStyle=roiColor(selected);traceCtx.lineWidth=2;traceCtx.beginPath();
   let drawing=false;
   y.forEach((value,index)=>{
     if(!Number.isFinite(value)){drawing=false;return;}
@@ -426,6 +502,60 @@ function drawTrace(data) {
 }
 
 function updateUndoButtons(){ $("undo-btn").disabled=!state.undo.length; $("redo-btn").disabled=!state.redo.length; }
+async function repairCachedMovie(){
+  if(!state.projectId)return;
+  const button=$("repair-cache-btn"), original=button.textContent;
+  const selectedId=state.selectedId;
+  const started=Date.now();
+  const timer=setInterval(()=>{
+    const seconds=Math.floor((Date.now()-started)/1000);
+    button.textContent=`Repairing... ${seconds}s`;
+    setStatus(`Repairing cached movie · ${seconds}s`,true);
+  },1000);
+  try{
+    clearError();button.disabled=true;button.textContent="Repairing...";
+    setStatus("Re-reading the original recording",true);
+    const payload=await api(`/api/projects/${state.projectId}/repair-cache`,{
+      method:"POST",body:"{}"
+    });
+    await loadProject(payload);
+    button.classList.add("hidden");
+    if(selectedId && state.rois.some(roi=>roi.id===selectedId))selectRoi(selectedId);
+    setStatus("Cached movie repaired");
+  }catch(error){showError(error.message);}
+  finally{
+    clearInterval(timer);button.disabled=false;button.textContent=original;
+  }
+}
+async function saveCurrentLayout(){
+  if(!state.projectId)return;
+  const button=$("save-layout-btn"), original=button.textContent;
+  try{
+    clearError();button.disabled=true;button.textContent="Saving...";
+    const layout=await api(`/api/projects/${state.projectId}/roi-layouts`,{
+      method:"POST",
+      body:JSON.stringify({name:$("layout-name").value || null})
+    });
+    await loadLayouts();
+    $("layout-select").value=layout.id;
+    setStatus(`Saved ROI layout: ${layout.name}`);
+  }catch(error){showError(error.message);}
+  finally{button.disabled=false;button.textContent=original;}
+}
+async function applyCurrentLayout(){
+  if(!state.projectId || !$("layout-select").value)return;
+  const button=$("apply-layout-btn"), original=button.textContent;
+  try{
+    clearError();button.disabled=true;button.textContent="Applying...";
+    const payload=await api(`/api/projects/${state.projectId}/apply-roi-layout`,{
+      method:"POST",
+      body:JSON.stringify({layout_id:$("layout-select").value})
+    });
+    await loadProject(payload);
+    setStatus("ROI layout applied");
+  }catch(error){showError(error.message);}
+  finally{button.disabled=false;button.textContent=original;}
+}
 async function restoreHistory(from,to){
   if(!from.length)return;
   const current=structuredClone(state.rois), target=from.pop();
@@ -473,7 +603,10 @@ $("accept-btn").addEventListener("click",()=>patchSelected({status:"accepted"}))
 $("reject-btn").addEventListener("click",()=>patchSelected({status:"rejected"}));
 $("delete-btn").addEventListener("click",()=>patchSelected({visible:0}));
 $("save-roi-btn").addEventListener("click",saveSelected);
+$("save-layout-btn").addEventListener("click",saveCurrentLayout);
+$("apply-layout-btn").addEventListener("click",applyCurrentLayout);
 $("trace-refresh").addEventListener("click",loadTrace);
+$("repair-cache-btn").addEventListener("click",repairCachedMovie);
 $("event-save").addEventListener("click",async()=>{
   if(!state.projectId)return;
   const start=Number($("stimulus-start").value);
@@ -499,4 +632,4 @@ $("export-btn").addEventListener("click",async()=>{
   finally{button.disabled=false;button.textContent=originalText;}
 });
 window.addEventListener("resize",()=>{resizeCanvas();render();});
-Promise.all([loadFiles(),loadProjects()]).catch(error=>showError(error.message));
+Promise.all([loadFiles(),loadProjects(),loadLayouts()]).catch(error=>showError(error.message));

@@ -6,7 +6,8 @@ from pathlib import Path
 from flask import Flask, jsonify, render_template, request, send_file
 
 from oir_pipeline import PipelineConfig, PipelineService
-from oir_pipeline.exports import build_export
+from oir_pipeline.service import CacheCorruptionError
+from oir_pipeline.exports import build_combined_presentation, build_export
 
 
 app = Flask(__name__)
@@ -26,12 +27,22 @@ def index():
 
 @app.get("/api/files")
 def files():
-    return jsonify({"files": service.available_files()})
+    return jsonify(
+        {
+            "files": service.available_files(),
+            "roots": [str(path) for path in service.config.data_roots],
+        }
+    )
 
 
 @app.get("/api/projects")
 def projects():
     return jsonify({"projects": service.db.list_projects()})
+
+
+@app.get("/api/roi-layouts")
+def roi_layouts():
+    return jsonify({"layouts": service.list_roi_layouts()})
 
 
 @app.post("/api/projects")
@@ -101,6 +112,24 @@ def add_roi(project_id: str):
         return api_error(exc)
 
 
+@app.post("/api/projects/<project_id>/roi-layouts")
+def save_roi_layout(project_id: str):
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(service.save_roi_layout(project_id, data.get("name"))), 201
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.post("/api/projects/<project_id>/apply-roi-layout")
+def apply_roi_layout(project_id: str):
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(service.apply_roi_layout(project_id, data["layout_id"]))
+    except Exception as exc:
+        return api_error(exc)
+
+
 @app.patch("/api/rois/<roi_id>")
 def update_roi(roi_id: str):
     try:
@@ -128,8 +157,25 @@ def trace(project_id: str, roi_id: str):
         if method not in {"local", "global"}:
             raise ValueError("Background must be local or global")
         return jsonify(service.get_or_measure_trace(project_id, roi_id, baseline, method))
+    except CacheCorruptionError as exc:
+        traceback.print_exc()
+        return jsonify(
+            {
+                "error": str(exc),
+                "code": "cache_corrupt",
+                "repair_url": f"/api/projects/{project_id}/repair-cache",
+            }
+        ), 409
     except Exception as exc:
         return api_error(exc)
+
+
+@app.post("/api/projects/<project_id>/repair-cache")
+def repair_cache(project_id: str):
+    try:
+        return jsonify(service.repair_project_cache(project_id))
+    except Exception as exc:
+        return api_error(exc, 500)
 
 
 @app.post("/api/projects/<project_id>/export")
@@ -148,6 +194,33 @@ def download(project_id: str):
         path = Path(project_data["project_dir"]) / f"{project_id}_results.zip"
         if not path.exists():
             path = build_export(service, project_id)
+        return send_file(path, as_attachment=True, download_name=path.name)
+    except Exception as exc:
+        return api_error(exc, 404)
+
+
+@app.post("/api/presentations")
+def create_combined_presentation():
+    try:
+        path, slide_count, skipped_count = build_combined_presentation(service)
+        return jsonify(
+            {
+                "download_url": "/api/presentations/download",
+                "filename": path.name,
+                "slide_count": slide_count,
+                "skipped_count": skipped_count,
+            }
+        )
+    except Exception as exc:
+        return api_error(exc, 500)
+
+
+@app.get("/api/presentations/download")
+def download_combined_presentation():
+    try:
+        path = service.config.instance_dir / "all_experiments_summary.pptx"
+        if not path.exists():
+            path, _slide_count, _skipped_count = build_combined_presentation(service)
         return send_file(path, as_attachment=True, download_name=path.name)
     except Exception as exc:
         return api_error(exc, 404)

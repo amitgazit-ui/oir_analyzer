@@ -11,7 +11,7 @@
     <div>
       <p class="eyebrow">OIR ANALYSIS</p>
       <h1>Neural Fluorescence Pipeline</h1>
-      <p>Automatic soma, axon, and synaptic-candidate detection with editable ROIs.</p>
+      <p>Soma, axon, and stimulation-area fluorescence analysis with reusable ROIs.</p>
     </div>
     <div class="header-actions">
       <span id="status-pill" class="pill">Ready</span>
@@ -47,6 +47,7 @@
         </label>
         <button id="create-btn" class="button primary">Import recording</button>
       </div>
+      <p class="import-note">OIR files are read directly from their existing folder. Larger recordings can take a minute to cache and are not uploaded through the browser.</p>
       <div class="existing-project-row">
         <label>
           Existing project
@@ -65,7 +66,8 @@
           <span>1. Detect structures</span>
           <span>2. Select, correct, and accept ROIs</span>
           <span>3. Check each selected ROI's trace below the image</span>
-          <span>4. Export results when review is finished</span>
+          <span>4. Save the ROI layout for recordings from the same location</span>
+          <span>5. Export the Excel results, colored ROI overlay, and graph PNGs</span>
         </div>
         <div class="section-title">
           <div><span class="step">02</span><h2>Review</h2></div>
@@ -93,9 +95,7 @@
           <select id="roi-class">
             <option value="soma">Soma</option>
             <option value="axon">Axon</option>
-            <option value="axon_segment">Axon segment</option>
-            <option value="punctum">Synaptic candidate</option>
-            <option value="unknown">Unknown</option>
+            <option value="stim">Stim area</option>
           </select>
           <input id="roi-label" type="text" placeholder="ROI label">
           <div class="button-row">
@@ -108,6 +108,15 @@
             <button id="redo-btn" class="button ghost" disabled>Redo</button>
             <button id="delete-btn" class="button ghost" disabled>Hide</button>
           </div>
+        </div>
+
+        <div class="layout-actions">
+          <h3>Reuse ROI locations</h3>
+          <input id="layout-name" type="text" placeholder="Layout name">
+          <button id="save-layout-btn" class="button secondary" disabled>Save current ROI layout</button>
+          <select id="layout-select"><option value="">No saved layouts</option></select>
+          <button id="apply-layout-btn" class="button ghost" disabled>Apply layout to this recording</button>
+          <p class="microcopy">Saved soma, axon, and stim ROIs are copied to the new recording and remain movable.</p>
         </div>
 
         <div class="roi-list-header">
@@ -130,10 +139,10 @@
             <canvas id="roi-canvas"></canvas>
           </div>
           <div class="legend">
-            <span><i class="soma"></i>Soma</span>
-            <span><i class="axon"></i>Axon</span>
-            <span><i class="punctum"></i>Synaptic candidate</span>
-            <span><i class="unknown"></i>Embedded/unknown</span>
+            <span>Each ROI keeps the same color on the image, raw graph, and dF/F graph.</span>
+            <span><i class="soma"></i>High-contrast ROI colors</span>
+            <span><i class="axon"></i>Every ROI is distinct</span>
+            <span><i class="stim"></i>Colors match the graphs</span>
           </div>
         </div>
 
@@ -152,6 +161,7 @@
               <label>Stimulus start <input id="stimulus-start" type="number" step="0.001"></label>
               <button id="event-save" class="button ghost">Save event</button>
               <button id="trace-refresh" class="button ghost">Recalculate</button>
+              <button id="repair-cache-btn" class="button danger hidden">Repair cached movie</button>
             </div>
           </div>
           <canvas id="trace-canvas" height="220"></canvas>

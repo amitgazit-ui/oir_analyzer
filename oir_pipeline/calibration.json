@@ -1,0 +1,30 @@
+{
+  "development": [
+    "exp002_small activation13% on the right cell_0001_LSM.oir",
+    "exp005_small activation axon13%_0001_LSM.oir",
+    "exp003_small activation13% on the left cell_0001_LSM.oir"
+  ],
+  "validation": [
+    "exp011_multiple stim on each cell15%_0001_LSM.oir",
+    "exp004_small activation13%_0001_LSM.oir"
+  ],
+  "vendor_trace_reference": [
+    "exp003_small activation13% on the left cell_0001_LSM.oir",
+    "exp005_small activation axon13%_0001_LSM.oir"
+  ],
+  "targets": {
+    "vendor_median_intensity_error": 0.005,
+    "vendor_max_intensity_error": 0.02,
+    "timestamp_error_s": 0.001,
+    "soma_precision": 0.9,
+    "soma_recall": 0.85,
+    "soma_median_dice": 0.8,
+    "axon_skeleton_precision": 0.85,
+    "axon_skeleton_recall": 0.7,
+    "punctum_precision": 0.9,
+    "punctum_recall": 0.65,
+    "trace_correlation": 0.95,
+    "trace_normalized_error": 0.1,
+    "review_time_reduction": 0.5
+  }
+}
