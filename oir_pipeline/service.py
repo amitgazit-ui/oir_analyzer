@@ -77,6 +77,88 @@ class PipelineService:
         )
         return roi_color(class_name, index)
 
+    def _geometry_overlaps_recording(
+        self,
+        geometry: dict,
+        recording: dict[str, Any],
+    ) -> bool:
+        return geometry_to_mask(
+            geometry,
+            (recording["height"], recording["width"]),
+            recording["pixel_size_um"] or 1.0,
+        ).any()
+
+    def _add_metadata_rois(
+        self,
+        project_id: str,
+        recording: dict[str, Any],
+        embedded: list[dict[str, Any]],
+        stimulation_regions: list[dict[str, Any]],
+    ) -> None:
+        presentation_index = sum(
+            roi["class_name"] in PRESENTATION_CLASSES
+            for roi in self.db.list_rois(project_id)
+        )
+        for index, item in enumerate(embedded, 1):
+            geometry = item["geometry"]
+            if not self._geometry_overlaps_recording(geometry, recording):
+                continue
+            self.db.add_roi(
+                project_id,
+                "soma",
+                item["name"] or f"Metadata ROI {index}",
+                geometry,
+                confidence=1.0,
+                status="accepted",
+                source="olympus",
+                color=roi_color("soma", presentation_index),
+            )
+            presentation_index += 1
+        for index, item in enumerate(stimulation_regions, 1):
+            geometry = item["geometry"]
+            if not self._geometry_overlaps_recording(geometry, recording):
+                continue
+            self.db.add_roi(
+                project_id,
+                "stim",
+                item["label"] or f"Stim {index}",
+                geometry,
+                confidence=1.0,
+                status="accepted",
+                source="olympus",
+                color=roi_color("stim", presentation_index),
+            )
+            presentation_index += 1
+
+    def _promote_legacy_metadata_rois(
+        self,
+        project_id: str,
+        recording: dict[str, Any],
+    ) -> None:
+        for roi in self.db.list_rois(project_id):
+            if roi["source"] != "olympus":
+                continue
+            overlaps = self._geometry_overlaps_recording(
+                roi["geometry"],
+                recording,
+            )
+            if not overlaps and roi["visible"]:
+                self.db.update_roi(roi["id"], {"visible": 0})
+                continue
+            if (
+                roi["class_name"] == "unknown"
+                and roi["status"] != "rejected"
+                and overlaps
+            ):
+                self.db.update_roi(
+                    roi["id"],
+                    {
+                        "class_name": "soma",
+                        "status": "accepted",
+                        "color": self._next_roi_color(project_id, "soma"),
+                    },
+                )
+
     def _learned_parameters(self, project_id: str | None = None) -> DetectionParameters:
         self.review_profile = reviewed_detection_profile(
             self.db, exclude_project_id=project_id
@@ -199,28 +281,12 @@ class PipelineService:
                 parameters_json=json.dumps(self.parameters.as_dict()),
                 status="ready",
             )
-            for index, item in enumerate(embedded, 1):
-                self.db.add_roi(
-                    project_id,
-                    "unknown",
-                    item["name"] or f"Embedded ROI {index}",
-                    item["geometry"],
-                    confidence=1.0,
-                    status="pending",
-                    source="olympus",
-                    color=roi_color("unknown", index - 1),
-                )
-            for index, item in enumerate(metadata.get("stimulation_regions", []), 1):
-                self.db.add_roi(
-                    project_id,
-                    "stim",
-                    item["label"] or f"Stim {index}",
-                    item["geometry"],
-                    confidence=1.0,
-                    status="accepted",
-                    source="olympus",
-                    color=roi_color("stim", index - 1),
-                )
+            self._add_metadata_rois(
+                project_id,
+                metadata,
+                embedded,
+                metadata.get("stimulation_regions", []),
+            )
             return self.project_payload(project_id)
         except Exception as exc:
             self.db.update_project(project_id, status="failed", error=str(exc))
@@ -512,6 +578,8 @@ class PipelineService:
             recording = self.db.get_recording(project_id)
         except KeyError:
             recording = None
+        if recording is not None:
+            self._promote_legacy_metadata_rois(project_id, recording)
         return {
             "project": project,
             "recording": recording,

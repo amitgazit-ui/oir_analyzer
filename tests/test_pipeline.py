@@ -201,6 +201,58 @@ class CalibrationTests(unittest.TestCase):
 
 
 class SyntheticServiceTests(unittest.TestCase):
+    def test_legacy_olympus_metadata_rois_are_promoted_when_project_opens(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = PipelineConfig(
+                root=root,
+                data_roots=(root,),
+                java_home=Path(
+                    "/Library/Java/JavaVirtualMachines/"
+                    "amazon-corretto-11.jdk/Contents/Home"
+                ),
+            )
+            service = PipelineService(config)
+            payload = service.create_synthetic_project(seed=8)
+            project_id = payload["project"]["id"]
+            valid_id = service.db.add_roi(
+                project_id,
+                "unknown",
+                "Metadata 1A",
+                {
+                    "type": "ellipse",
+                    "center": [40, 40],
+                    "radii": [8, 8],
+                    "rotation": 0,
+                },
+                confidence=1.0,
+                status="pending",
+                source="olympus",
+            )
+            invalid_id = service.db.add_roi(
+                project_id,
+                "unknown",
+                "Outside metadata ROI",
+                {
+                    "type": "ellipse",
+                    "center": [1000, 1000],
+                    "radii": [8, 8],
+                    "rotation": 0,
+                },
+                confidence=1.0,
+                status="pending",
+                source="olympus",
+            )
+
+            opened = service.project_payload(project_id)
+            by_id = {roi["id"]: roi for roi in opened["rois"]}
+            self.assertEqual(by_id[valid_id]["class_name"], "soma")
+            self.assertEqual(by_id[valid_id]["status"], "accepted")
+            self.assertIn(by_id[valid_id]["color"], HIGH_CONTRAST_COLORS)
+            self.assertEqual(by_id[invalid_id]["class_name"], "unknown")
+            self.assertEqual(by_id[invalid_id]["status"], "pending")
+            self.assertEqual(by_id[invalid_id]["visible"], 0)
+
     def test_corrupt_cache_can_be_rebuilt_without_losing_rois(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

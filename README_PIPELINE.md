@@ -30,9 +30,11 @@ modified or copied.
 
 1. Import an OIR recording or create the deterministic synthetic test movie.
 2. Run detection to register frames and propose soma and axon ROIs.
-3. Review candidates and draw stimulation areas with the `Stim area` tag.
-   Olympus stimulation regions embedded in OIR metadata are imported
-   automatically when available.
+3. Olympus analysis ROIs embedded in OIR metadata are imported first as
+   accepted Soma ROIs, preserving their metadata labels. Olympus stimulation
+   regions are imported as accepted Stim ROIs. Regions outside the selected
+   image plane are ignored. Automatic detection remains available for axons
+   and any additional structures.
 4. Accept the Soma, Axon, and Stim ROIs that should appear in results. Each ROI
    keeps one color across the image overlay, Excel charts, and PNG graphs.
 5. Use `Save current ROI layout` for repeated recordings at the same field of
