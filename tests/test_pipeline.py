@@ -23,7 +23,7 @@ from oir_pipeline.geometry import (
     ordered_skeleton_points,
     split_polyline,
 )
-from oir_pipeline.ingest import _quantity_seconds
+from oir_pipeline.ingest import _quantity_seconds, _unsupported_recording_message
 from oir_pipeline.processing import (
     DetectionParameters,
     detect_structures,
@@ -181,6 +181,37 @@ class CalibrationTests(unittest.TestCase):
             _quantity_seconds(1374.219, bare_values_are_ms=True),
             1.374219,
         )
+
+    def test_unsupported_oir_message_points_to_lsm_stack(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "exp002 stimulation only.oir"
+            source.touch()
+            (root / "exp002_0001_LSM.oir").touch()
+
+            message = _unsupported_recording_message(
+                source,
+                RuntimeError("BioformatsReader does not support the image"),
+            )
+
+            self.assertIn("stimulation/metadata-only", message)
+            self.assertIn("exp002_0001_LSM.oir", message)
+
+    def test_unsupported_helper_tiff_message_points_to_lsm_stack(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "registered time points.tif"
+            source.touch()
+            (root / "exp001_0001_LSM.oir").touch()
+
+            message = _unsupported_recording_message(
+                source,
+                RuntimeError("BioformatsReader does not support the image"),
+            )
+
+            self.assertIn("does not look like the main Olympus image recording", message)
+            self.assertIn("registered/helper TIFF", message)
+            self.assertIn("exp001_0001_LSM.oir", message)
 
     def test_vendor_comparison(self):
         result = compare_vendor_trace(

@@ -15,6 +15,46 @@ from .zarr_compat import zarr
 ProgressCallback = Callable[[float, str], None]
 
 
+def _nearby_lsm_recordings(source: Path) -> list[str]:
+    if not source.parent.is_dir():
+        return []
+    candidates = [
+        path.name
+        for path in sorted(source.parent.glob("*.oir"))
+        if path != source and "_LSM" in path.stem
+    ]
+    return candidates[:5]
+
+
+def _is_likely_helper_file(source: Path) -> bool:
+    name = source.name.lower()
+    if source.suffix.lower() in {".tif", ".tiff"}:
+        return True
+    return any(token in name for token in ("registered", "time points"))
+
+
+def _unsupported_recording_message(source: Path, exc: Exception) -> str:
+    suggestions = _nearby_lsm_recordings(source)
+    hint = (
+        " Choose the matching *_LSM.oir file from the same experiment folder."
+        if not suggestions
+        else " Try one of the nearby image-stack files: " + ", ".join(suggestions)
+    )
+    if _is_likely_helper_file(source):
+        return (
+            f"{source.name} does not look like the main Olympus image recording. "
+            "It is probably a registered/helper TIFF or stimulation metadata file, "
+            f"not the time-lapse image stack.{hint} "
+            f"Original reader error: {exc}"
+        )
+    return (
+        f"Bio-Formats cannot open this file as an image recording: {source.name}. "
+        "Olympus sometimes saves stimulation/metadata-only OIR files beside the "
+        f"actual LSM image-stack OIR files.{hint} "
+        f"Original reader error: {exc}"
+    )
+
+
 def configure_bioformats(config: PipelineConfig) -> None:
     os.environ.setdefault("JAVA_HOME", str(config.java_home))
     os.environ.setdefault("BIOFORMATS_VERSION", config.bioformats_version)
@@ -140,7 +180,13 @@ def ingest_recording(
 
     callback = progress or (lambda _fraction, _message: None)
     callback(0.01, "Opening OIR metadata")
-    image = AICSImage(source, reader=BioformatsReader)
+    try:
+        image = AICSImage(source, reader=BioformatsReader)
+    except Exception as exc:
+        message = str(exc)
+        if "does not support the image" in message or "Unsupported file format" in message:
+            raise ValueError(_unsupported_recording_message(source, exc)) from exc
+        raise
     dims = image.dims
     if channel >= dims.C or z_index >= dims.Z:
         raise ValueError(
