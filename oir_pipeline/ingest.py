@@ -18,12 +18,20 @@ ProgressCallback = Callable[[float, str], None]
 def _nearby_lsm_recordings(source: Path) -> list[str]:
     if not source.parent.is_dir():
         return []
+    exp_match = re.search(r"\bexp\d+\b", source.stem, re.IGNORECASE)
+    exp_id = exp_match.group(0).lower() if exp_match else None
     candidates = [
-        path.name
+        path
         for path in sorted(source.parent.glob("*.oir"))
         if path != source and "_LSM" in path.stem
     ]
-    return candidates[:5]
+    candidates.sort(
+        key=lambda path: (
+            0 if exp_id and exp_id in path.stem.lower() else 1,
+            path.name.lower(),
+        )
+    )
+    return [path.name for path in candidates[:5]]
 
 
 def _is_likely_helper_file(source: Path) -> bool:

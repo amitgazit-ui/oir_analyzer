@@ -213,6 +213,25 @@ class CalibrationTests(unittest.TestCase):
             self.assertIn("registered/helper TIFF", message)
             self.assertIn("exp001_0001_LSM.oir", message)
 
+    def test_unsupported_message_prioritizes_matching_experiment_number(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "exp011 hoerchst_0001.oir"
+            source.touch()
+            for index in range(1, 6):
+                (root / f"exp{index:03d}_0001_LSM.oir").touch()
+            (root / "exp011_0001_LSM.oir").touch()
+
+            message = _unsupported_recording_message(
+                source,
+                RuntimeError("BioformatsReader does not support the image"),
+            )
+
+            self.assertIn(
+                "Try one of the nearby image-stack files: exp011_0001_LSM.oir",
+                message,
+            )
+
     def test_vendor_comparison(self):
         result = compare_vendor_trace(
             [100, 102, 104],
