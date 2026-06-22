@@ -50,9 +50,22 @@ async function api(url, options={}) {
 
 async function loadFiles() {
   const data = await api("/api/files");
+  const folders = new Map();
+  for (const file of data.files) {
+    const folder = file.relative_folder && file.relative_folder !== "."
+      ? file.relative_folder
+      : file.folder;
+    if (!folders.has(folder)) folders.set(folder, []);
+    folders.get(folder).push(file);
+  }
   $("file-select").innerHTML = data.files.length
-    ? data.files.map(file =>
-        `<option value="${escapeHtml(file.path)}">${escapeHtml(file.name)} · ${formatBytes(file.size_bytes)}</option>`
+    ? Array.from(folders.entries()).map(([folder, files]) =>
+        `<optgroup label="${escapeHtml(folder)}">` +
+        files.map(file => {
+          const kind = file.is_lsm_stack ? "image stack" : "metadata/helper";
+          return `<option value="${escapeHtml(file.path)}">${escapeHtml(file.name)} · ${kind} · ${formatBytes(file.size_bytes)}</option>`;
+        }).join("") +
+        `</optgroup>`
       ).join("")
     : `<option value="" disabled>No recordings found</option>`;
   $("create-btn").disabled = !data.files.length;

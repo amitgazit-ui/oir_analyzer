@@ -233,6 +233,9 @@ class PipelineService:
                         {
                             "name": path.name,
                             "path": str(path),
+                            "folder": str(path.parent),
+                            "relative_folder": str(path.parent.relative_to(root)),
+                            "is_lsm_stack": "_LSM" in path.stem,
                             "size_bytes": path.stat().st_size,
                         }
                     )

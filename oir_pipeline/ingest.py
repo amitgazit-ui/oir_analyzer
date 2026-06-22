@@ -16,6 +16,10 @@ ProgressCallback = Callable[[float, str], None]
 
 
 def _nearby_lsm_recordings(source: Path) -> list[str]:
+    return [path.name for path in _nearby_lsm_paths(source)[:5]]
+
+
+def _nearby_lsm_paths(source: Path) -> list[Path]:
     if not source.parent.is_dir():
         return []
     exp_match = re.search(r"\bexp\d+\b", source.stem, re.IGNORECASE)
@@ -31,7 +35,21 @@ def _nearby_lsm_recordings(source: Path) -> list[str]:
             path.name.lower(),
         )
     )
-    return [path.name for path in candidates[:5]]
+    return candidates
+
+
+def _matching_lsm_recording(source: Path) -> Path | None:
+    candidates = _nearby_lsm_paths(source)
+    if not candidates:
+        return None
+    exp_match = re.search(r"\bexp\d+\b", source.stem, re.IGNORECASE)
+    if not exp_match:
+        return candidates[0]
+    exp_id = exp_match.group(0).lower()
+    for candidate in candidates:
+        if exp_id in candidate.stem.lower():
+            return candidate
+    return candidates[0]
 
 
 def _is_likely_helper_file(source: Path) -> bool:
@@ -188,13 +206,22 @@ def ingest_recording(
 
     callback = progress or (lambda _fraction, _message: None)
     callback(0.01, "Opening OIR metadata")
+    image_source = source
+    metadata_source = source
     try:
-        image = AICSImage(source, reader=BioformatsReader)
+        image = AICSImage(image_source, reader=BioformatsReader)
     except Exception as exc:
         message = str(exc)
         if "does not support the image" in message or "Unsupported file format" in message:
-            raise ValueError(_unsupported_recording_message(source, exc)) from exc
-        raise
+            companion = _matching_lsm_recording(source)
+            if companion:
+                callback(0.02, f"Using image stack {companion.name}")
+                image_source = companion
+                image = AICSImage(image_source, reader=BioformatsReader)
+            else:
+                raise ValueError(_unsupported_recording_message(source, exc)) from exc
+        else:
+            raise
     dims = image.dims
     if channel >= dims.C or z_index >= dims.Z:
         raise ValueError(
@@ -244,9 +271,9 @@ def ingest_recording(
         timestamps = list(np.arange(frames, dtype=float))
     pps = image.physical_pixel_sizes
     pixel_size = float(pps.X or pps.Y or 1.0)
-    embedded = parse_embedded_rois(source)
-    stimulation_regions = parse_stimulation_regions(source)
-    schedule = parse_stimulation_schedule(source)
+    embedded = parse_embedded_rois(metadata_source)
+    stimulation_regions = parse_stimulation_regions(metadata_source)
+    schedule = parse_stimulation_schedule(metadata_source)
     stimulus_events = []
     if schedule and timestamps:
         start_index = min(schedule["start_frame"], frames - 1)
@@ -264,6 +291,10 @@ def ingest_recording(
         )
     metadata = {
         "source_name": source.name,
+        "image_source_name": image_source.name,
+        "image_source_path": str(image_source),
+        "metadata_source_name": metadata_source.name,
+        "metadata_source_path": str(metadata_source),
         "frames": frames,
         "height": height,
         "width": width,

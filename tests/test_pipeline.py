@@ -23,7 +23,11 @@ from oir_pipeline.geometry import (
     ordered_skeleton_points,
     split_polyline,
 )
-from oir_pipeline.ingest import _quantity_seconds, _unsupported_recording_message
+from oir_pipeline.ingest import (
+    _matching_lsm_recording,
+    _quantity_seconds,
+    _unsupported_recording_message,
+)
 from oir_pipeline.processing import (
     DetectionParameters,
     detect_structures,
@@ -232,6 +236,17 @@ class CalibrationTests(unittest.TestCase):
                 message,
             )
 
+    def test_matching_lsm_recording_uses_selected_experiment_number(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "exp011 hoerchst_0001.oir"
+            source.touch()
+            (root / "exp001_0001_LSM.oir").touch()
+            matching = root / "exp011_multiple stim on each cell15%_0001_LSM.oir"
+            matching.touch()
+
+            self.assertEqual(_matching_lsm_recording(source), matching)
+
     def test_vendor_comparison(self):
         result = compare_vendor_trace(
             [100, 102, 104],
@@ -251,6 +266,29 @@ class CalibrationTests(unittest.TestCase):
 
 
 class SyntheticServiceTests(unittest.TestCase):
+    def test_available_files_include_folder_labels(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / "18.6"
+            folder.mkdir()
+            recording = folder / "exp011_0001_LSM.oir"
+            recording.touch()
+            config = PipelineConfig(
+                root=root,
+                data_roots=(root,),
+                java_home=Path(
+                    "/Library/Java/JavaVirtualMachines/"
+                    "amazon-corretto-11.jdk/Contents/Home"
+                ),
+            )
+            service = PipelineService(config)
+
+            files = service.available_files()
+
+            self.assertEqual(files[0]["name"], recording.name)
+            self.assertEqual(files[0]["relative_folder"], "18.6")
+            self.assertTrue(files[0]["is_lsm_stack"])
+
     def test_legacy_olympus_metadata_rois_are_promoted_when_project_opens(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
