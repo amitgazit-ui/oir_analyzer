@@ -7,7 +7,6 @@ from flask import Flask, jsonify, render_template, request, send_file
 
 from oir_pipeline import PipelineConfig, PipelineService
 from oir_pipeline.service import CacheCorruptionError
-from oir_pipeline.exports import build_combined_presentation, build_export
 
 
 app = Flask(__name__)
@@ -181,6 +180,8 @@ def repair_cache(project_id: str):
 @app.post("/api/projects/<project_id>/export")
 def export(project_id: str):
     try:
+        from oir_pipeline.exports import build_export
+
         path = build_export(service, project_id)
         return jsonify({"download_url": f"/api/projects/{project_id}/download"})
     except Exception as exc:
@@ -190,6 +191,8 @@ def export(project_id: str):
 @app.get("/api/projects/<project_id>/download")
 def download(project_id: str):
     try:
+        from oir_pipeline.exports import build_export
+
         project_data = service.db.get_project(project_id)
         path = Path(project_data["project_dir"]) / f"{project_id}_results.zip"
         if not path.exists():
@@ -202,6 +205,8 @@ def download(project_id: str):
 @app.post("/api/presentations")
 def create_combined_presentation():
     try:
+        from oir_pipeline.exports import build_combined_presentation
+
         path, slide_count, skipped_count = build_combined_presentation(service)
         return jsonify(
             {
@@ -218,6 +223,8 @@ def create_combined_presentation():
 @app.get("/api/presentations/download")
 def download_combined_presentation():
     try:
+        from oir_pipeline.exports import build_combined_presentation
+
         path = service.config.instance_dir / "all_experiments_summary.pptx"
         if not path.exists():
             path, _slide_count, _skipped_count = build_combined_presentation(service)

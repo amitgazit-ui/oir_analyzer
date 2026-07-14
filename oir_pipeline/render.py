@@ -5,13 +5,11 @@ import io
 import os
 import tempfile
 
-os.environ.setdefault(
-    "MPLCONFIGDIR", os.path.join(tempfile.gettempdir(), "oir_pipeline_matplotlib")
-)
-import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+cache_root = os.path.join(tempfile.gettempdir(), "oir_pipeline_cache")
+os.makedirs(cache_root, exist_ok=True)
+os.environ.setdefault("MPLCONFIGDIR", os.path.join(cache_root, "matplotlib"))
+os.environ.setdefault("XDG_CACHE_HOME", cache_root)
+os.makedirs(os.environ["MPLCONFIGDIR"], exist_ok=True)
 import numpy as np
 from PIL import Image
 
@@ -19,6 +17,15 @@ from .colors import roi_color
 from .geometry import geometry_to_mask
 from .processing import normalize_image
 from .zarr_compat import zarr
+
+
+def _pyplot():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    return plt
 
 
 def preview_png(store_path: str, registered: bool = True) -> bytes:
@@ -29,8 +36,14 @@ def preview_png(store_path: str, registered: bool = True) -> bytes:
         else "mean_raw"
     )
     image = (normalize_image(np.asarray(root[key])) * 255).astype(np.uint8)
-    colored = plt.get_cmap("inferno")(image / 255.0)[..., :3]
-    output = (colored * 255).astype(np.uint8)
+    output = np.stack(
+        [
+            np.clip(image.astype(np.uint16) * 2, 0, 255),
+            image,
+            np.clip(image.astype(np.uint16) // 3, 0, 255),
+        ],
+        axis=-1,
+    ).astype(np.uint8)
     buffer = io.BytesIO()
     Image.fromarray(output).save(buffer, format="PNG")
     return buffer.getvalue()
@@ -41,6 +54,7 @@ def overlay_png(
     rois: list[dict],
     pixel_size_um: float,
 ) -> bytes:
+    plt = _pyplot()
     root = zarr.open_group(store_path, mode="r")
     image = np.asarray(
         root["mean_registered" if "mean_registered" in root else "mean_raw"]

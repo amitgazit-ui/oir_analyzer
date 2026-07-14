@@ -289,6 +289,26 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertEqual(files[0]["relative_folder"], "18.6")
             self.assertTrue(files[0]["is_lsm_stack"])
 
+    def test_create_project_rejects_duplicate_active_import(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "exp001.oir"
+            source.touch()
+            config = PipelineConfig(
+                root=root,
+                data_roots=(root,),
+                java_home=Path(
+                    "/Library/Java/JavaVirtualMachines/"
+                    "amazon-corretto-11.jdk/Contents/Home"
+                ),
+            )
+            service = PipelineService(config)
+            project_id = service.db.create_project("exp001", source, root / "pending")
+            service.db.update_project(project_id, status="ingesting")
+
+            with self.assertRaisesRegex(ValueError, "already importing"):
+                service.create_project(source)
+
     def test_legacy_olympus_metadata_rois_are_promoted_when_project_opens(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -123,6 +123,16 @@ async function createProject(synthetic=false) {
       $("create-btn").disabled=false; $("synthetic-btn").disabled=false;
       return;
     }
+    const importing=projects.find(project=>
+      project.source_path===sourcePath && project.status==="ingesting"
+    );
+    if(importing){
+      $("project-summary").classList.remove("hidden");
+      $("project-summary").textContent="This recording is already importing. Please wait for it to finish before clicking Import again.";
+      setStatus("Already importing",true);
+      $("create-btn").disabled=false; $("synthetic-btn").disabled=false;
+      return;
+    }
     $("project-summary").classList.remove("hidden");
     $("project-summary").textContent="Reading the OIR directly from disk. Large recordings can take a minute; keep this page open.";
     importTimer=setInterval(()=>{

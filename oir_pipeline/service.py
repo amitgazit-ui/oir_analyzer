@@ -253,6 +253,16 @@ class PipelineService:
         progress: ProgressCallback | None = None,
     ) -> dict[str, Any]:
         source_path = self.config.validate_source(source)
+        for project in self.db.list_projects():
+            existing_source = Path(project["source_path"]).expanduser().resolve()
+            if (
+                existing_source == source_path
+                and project["status"] == "ingesting"
+            ):
+                raise ValueError(
+                    "This recording is already importing. Please wait for the "
+                    "current import to finish before starting it again."
+                )
         project_id = self.db.create_project(
             name or source_path.stem,
             source_path,
