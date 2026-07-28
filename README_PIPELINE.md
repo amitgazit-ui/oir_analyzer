@@ -35,13 +35,15 @@ modified or copied.
    regions are imported as accepted Stim ROIs. Regions outside the selected
    image plane are ignored. Automatic detection remains available for axons
    and any additional structures.
-4. Accept the Soma, Axon, and Stim ROIs that should appear in results. Each ROI
+4. Draw and accept exactly one Background ROI for subtraction, then accept the
+   Soma, Axon, and Stim ROIs that should appear in results. Each signal ROI
    keeps one color across the image overlay, Excel charts, and PNG graphs.
 5. Use `Save current ROI layout` for repeated recordings at the same field of
    view. On another recording, choose the saved layout and click
    `Apply layout to this recording`; copied ROIs remain movable and editable.
-6. Export a compact ZIP containing `fluorescence_results.xlsx`,
-   `roi_overlay.png`, `raw_f_graph.png`, and `dff_graph.png`.
+6. Export a compact ZIP whose file names use the original recording name. Use
+   `Save for later analysis` after calculating an activated ROI, then click the
+   top `Mean ± SEM` button to export all saved ROIs across projects.
 
 If a cached Zarr chunk becomes unreadable, the trace panel shows
 `Repair cached movie`. This rebuilds the local movie cache from the original
@@ -67,10 +69,13 @@ or detecting again. The prepared blind evaluation project is named
 `BLIND EVALUATION - exp010 tuned detector`.
 
 Presentation traces contain accepted, visible Soma, Axon, and Stim ROIs only.
+Background ROIs are used for subtraction and are not exported as signal traces.
 Wide trace column names contain the ROI class, displayed label, and database
 ROI ID. The `Trace Map` sheet provides the same mapping and ROI color
 explicitly. Presentation ROIs use a shared high-contrast palette so adjacent
-soma, axon, and stimulation traces are easier to distinguish.
+soma, axon, and stimulation traces are easier to distinguish. dF/F is computed
+as `(background-subtracted signal - mean baseline) / mean baseline`; the
+baseline defaults to frames before the saved stimulus.
 
 ## Tests
 

@@ -88,6 +88,11 @@ CREATE TABLE IF NOT EXISTS roi_layouts (
     rois_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS saved_analysis_rois (
+    roi_id TEXT PRIMARY KEY REFERENCES rois(id) ON DELETE CASCADE,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -418,6 +423,62 @@ class Database:
                 """,
                 (project_id,),
             )
+
+    def save_analysis_roi(self, roi_id: str, project_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO saved_analysis_rois
+                (roi_id, project_id, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (roi_id, project_id, utc_now()),
+            )
+
+    def remove_analysis_roi(self, roi_id: str) -> None:
+        with self.connect() as conn:
+            conn.execute(
+                "DELETE FROM saved_analysis_rois WHERE roi_id = ?",
+                (roi_id,),
+            )
+
+    def list_saved_analysis_rois(self) -> list[dict[str, Any]]:
+        with self.connect() as conn:
+            conn.execute(
+                """
+                DELETE FROM saved_analysis_rois
+                WHERE roi_id NOT IN (
+                    SELECT id FROM rois
+                    WHERE visible = 1
+                      AND status = 'accepted'
+                      AND class_name IN ('soma', 'axon', 'stim')
+                )
+                """
+            )
+            rows = conn.execute(
+                """
+                SELECT
+                    saved.roi_id,
+                    saved.project_id,
+                    saved.created_at,
+                    projects.name AS project_name,
+                    projects.source_path,
+                    rois.label,
+                    rois.class_name,
+                    rois.color
+                FROM saved_analysis_rois saved
+                JOIN rois ON rois.id = saved.roi_id
+                JOIN projects ON projects.id = saved.project_id
+                WHERE rois.visible = 1
+                  AND rois.status = 'accepted'
+                  AND rois.class_name IN ('soma', 'axon', 'stim')
+                ORDER BY projects.source_path, rois.class_name, rois.label
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def saved_analysis_roi_ids(self) -> list[str]:
+        return [row["roi_id"] for row in self.list_saved_analysis_rois()]
 
     def save_roi_layout(
         self,

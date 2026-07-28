@@ -4,6 +4,7 @@ import numpy as np
 from skimage import morphology
 
 from .geometry import geometry_to_mask, local_ring, shifted_mask
+from .kinetics import analyze_kinetics
 from .zarr_compat import zarr
 
 
@@ -31,14 +32,103 @@ def default_baseline(
     return start, float(timestamps_s[min(count - 1, len(timestamps_s) - 1)])
 
 
+def _baseline_mask(time: np.ndarray, baseline: tuple[float, float]) -> np.ndarray:
+    return (time >= baseline[0]) & (time <= baseline[1])
+
+
+def _peak_index(values: np.ndarray, eligible: np.ndarray) -> int | None:
+    mask = np.isfinite(values) & eligible
+    indices = np.flatnonzero(mask)
+    if not indices.size:
+        return None
+    return int(indices[np.argmax(values[indices])])
+
+
+def trace_metrics(
+    time: np.ndarray,
+    corrected: np.ndarray,
+    dff: np.ndarray,
+    baseline: tuple[float, float],
+    events: list[dict] | None = None,
+) -> dict:
+    baseline_region = _baseline_mask(time, baseline)
+    if not baseline_region.any():
+        return {}
+    stimulus_s = float(events[0]["start_s"]) if events else baseline[1]
+    response_region = time >= stimulus_s
+    if not response_region.any():
+        response_region = ~baseline_region
+    peak = _peak_index(dff, response_region)
+    corrected_baseline = _finite_mean(corrected[baseline_region])
+    dff_baseline = _finite_mean(dff[baseline_region])
+    result = {
+        "baseline_corrected": corrected_baseline,
+        "baseline_dff": dff_baseline,
+        "stimulus_start_s": stimulus_s,
+        "raw_amplitude": float("nan"),
+        "dff_amplitude": float("nan"),
+        "peak_frame": None,
+        "peak_time_s": float("nan"),
+        "t_half_s": float("nan"),
+        "tau_decay_s": float("nan"),
+    }
+    if peak is None:
+        return result
+    result["peak_frame"] = int(peak)
+    result["peak_time_s"] = float(time[peak])
+    result["raw_amplitude"] = float(corrected[peak] - corrected_baseline)
+    result["dff_amplitude"] = float(dff[peak] - dff_baseline)
+
+    target = dff_baseline + (dff[peak] - dff_baseline) / 2.0
+    after_peak = np.arange(peak + 1, len(dff))
+    crossings = [
+        index for index in after_peak
+        if np.isfinite(dff[index]) and dff[index] <= target
+    ]
+    if crossings:
+        result["t_half_s"] = float(time[crossings[0]] - time[peak])
+
+    decay_mask = (
+        (time > time[peak])
+        & np.isfinite(dff)
+        & ((dff - dff_baseline) > 0)
+    )
+    if decay_mask.sum() >= 3 and np.isfinite(dff_baseline):
+        x = time[decay_mask] - time[peak]
+        y = np.log(dff[decay_mask] - dff_baseline)
+        try:
+            slope, _intercept = np.polyfit(x, y, 1)
+            if np.isfinite(slope) and slope < 0:
+                result["tau_decay_s"] = float(-1.0 / slope)
+        except (TypeError, ValueError, np.linalg.LinAlgError):
+            pass
+    return result
+
+
+def _mean_trace_for_geometry(
+    movie,
+    registered_mask: np.ndarray,
+    shifts: list[list[float]],
+) -> np.ndarray:
+    values = []
+    for index in range(movie.shape[0]):
+        inverse = tuple(-value for value in shifts[index]) if shifts else (0.0, 0.0)
+        roi_mask = shifted_mask(registered_mask, inverse)
+        frame = np.asarray(movie[index], dtype=np.float32)
+        values.append(_finite_mean(frame[roi_mask]))
+    return np.asarray(values)
+
+
 def measure_trace(
     store_path: str,
     geometry: dict,
+    background_geometry: dict,
     timestamps_s: list[float],
     pixel_size_um: float,
     shifts: list[list[float]],
     all_geometries: list[dict],
     baseline: tuple[float, float],
+    events: list[dict] | None = None,
     background_method: str = "local",
 ) -> dict:
     root = zarr.open_group(store_path, mode="r")
@@ -47,6 +137,9 @@ def measure_trace(
     registered_mask = geometry_to_mask(geometry, shape, pixel_size_um)
     if not registered_mask.any():
         raise ValueError("ROI geometry produced an empty mask")
+    background_mask = geometry_to_mask(background_geometry, shape, pixel_size_um)
+    if not background_mask.any():
+        raise ValueError("Background ROI geometry produced an empty mask")
     occupied = np.zeros(shape, dtype=bool)
     for other in all_geometries:
         occupied |= geometry_to_mask(other, shape, pixel_size_um)
@@ -61,7 +154,8 @@ def measure_trace(
         cutoff = np.percentile(reference[global_background], 55)
         global_background &= reference <= cutoff
     time = np.asarray(timestamps_s, dtype=float)
-    raw_values = []
+    raw = _mean_trace_for_geometry(movie, registered_mask, shifts)
+    manual_background = _mean_trace_for_geometry(movie, background_mask, shifts)
     local_values = []
     global_values = []
     for index in range(movie.shape[0]):
@@ -72,25 +166,22 @@ def measure_trace(
         local_mask = shifted_mask(ring, inverse)
         global_mask = shifted_mask(global_background, inverse)
         frame = np.asarray(movie[index], dtype=np.float32)
-        raw_values.append(_finite_mean(frame[roi_mask]))
         local_values.append(
             _finite_mean(frame[local_mask]) if local_mask.any() else float("nan")
         )
         global_values.append(
             _finite_mean(frame[global_mask]) if global_mask.any() else float("nan")
         )
-    raw = np.asarray(raw_values)
     local_bg = np.asarray(local_values)
     global_bg = np.asarray(global_values)
     if not np.isfinite(local_bg).all():
         local_bg = np.where(np.isfinite(local_bg), local_bg, global_bg)
-    selected_bg = global_bg if background_method == "global" else local_bg
-    selected_bg = np.where(np.isfinite(selected_bg), selected_bg, 0.0)
-    corrected = raw - selected_bg
-    baseline_mask = (time >= baseline[0]) & (time <= baseline[1])
+    manual_background = np.where(np.isfinite(manual_background), manual_background, 0.0)
+    corrected = raw - manual_background
+    baseline_mask = _baseline_mask(time, baseline)
     if not baseline_mask.any():
         raise ValueError("Baseline window contains no frames")
-    f0 = _finite_median(corrected[baseline_mask])
+    f0 = _finite_mean(corrected[baseline_mask])
     if np.isfinite(f0):
         denominator = abs(f0) if abs(f0) > 1e-9 else 1.0
         dff = (corrected - f0) / denominator
@@ -107,17 +198,22 @@ def measure_trace(
         baseline_trend = _finite_median(trend[baseline_mask])
         if np.isfinite(baseline_trend):
             bleach = corrected / np.maximum(trend, 1e-9) * baseline_trend
+    kinetics = analyze_kinetics(time, dff, baseline, events)
     return {
         "time_s": time.tolist(),
         "raw": raw.tolist(),
+        "manual_background": manual_background.tolist(),
         "local_background": local_bg.tolist(),
         "global_background": global_bg.tolist(),
         "corrected": corrected.tolist(),
         "dff": dff.tolist(),
         "bleach_corrected": bleach.tolist(),
+        "metrics": trace_metrics(time, corrected, dff, baseline, events),
+        "kinetics": kinetics,
         "f0": f0,
         "area_px": int(registered_mask.sum()),
-        "background_method": background_method,
+        "background_method": "manual_roi",
+        "formula": "(corrected - mean(corrected baseline)) / mean(corrected baseline)",
         "baseline_start_s": baseline[0],
         "baseline_end_s": baseline[1],
     }

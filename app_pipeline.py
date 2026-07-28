@@ -39,6 +39,60 @@ def projects():
     return jsonify({"projects": service.db.list_projects()})
 
 
+@app.get("/api/saved-analysis")
+def saved_analysis():
+    try:
+        return jsonify(service.saved_analysis_payload())
+    except Exception as exc:
+        return api_error(exc, 500)
+
+
+@app.post("/api/saved-analysis")
+def save_analysis_roi():
+    data = request.get_json(silent=True) or {}
+    try:
+        return jsonify(service.save_analysis_roi(data["roi_id"])), 201
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.delete("/api/saved-analysis/<roi_id>")
+def remove_analysis_roi(roi_id: str):
+    try:
+        return jsonify(service.remove_analysis_roi(roi_id))
+    except Exception as exc:
+        return api_error(exc)
+
+
+@app.post("/api/aggregate/export")
+def aggregate_export():
+    try:
+        from oir_pipeline.exports import build_aggregate_export
+
+        data = request.get_json(silent=True) or {}
+        roi_ids = data.get("roi_ids") or service.db.saved_analysis_roi_ids()
+        path = build_aggregate_export(service, roi_ids)
+        return jsonify(
+            {
+                "download_url": "/api/aggregate/download",
+                "filename": path.name,
+            }
+        )
+    except Exception as exc:
+        return api_error(exc, 500)
+
+
+@app.get("/api/aggregate/download")
+def aggregate_download():
+    try:
+        path = service.config.instance_dir / "saved_roi_mean_sem.xlsx"
+        if not path.exists():
+            raise FileNotFoundError("No aggregate workbook has been created yet.")
+        return send_file(path, as_attachment=True, download_name=path.name)
+    except Exception as exc:
+        return api_error(exc, 404)
+
+
 @app.get("/api/roi-layouts")
 def roi_layouts():
     return jsonify({"layouts": service.list_roi_layouts()})
@@ -183,7 +237,12 @@ def export(project_id: str):
         from oir_pipeline.exports import build_export
 
         path = build_export(service, project_id)
-        return jsonify({"download_url": f"/api/projects/{project_id}/download"})
+        return jsonify(
+            {
+                "download_url": f"/api/projects/{project_id}/download",
+                "filename": path.name,
+            }
+        )
     except Exception as exc:
         return api_error(exc, 500)
 
@@ -194,7 +253,8 @@ def download(project_id: str):
         from oir_pipeline.exports import build_export
 
         project_data = service.db.get_project(project_id)
-        path = Path(project_data["project_dir"]) / f"{project_id}_results.zip"
+        source_stem = Path(project_data["source_path"]).stem
+        path = Path(project_data["project_dir"]) / f"{source_stem}_results.zip"
         if not path.exists():
             path = build_export(service, project_id)
         return send_file(path, as_attachment=True, download_name=path.name)

@@ -31,6 +31,10 @@ class CacheCorruptionError(RuntimeError):
     """Raised when a cached Zarr chunk can no longer be decompressed."""
 
 
+class BackgroundRoiError(ValueError):
+    """Raised when a project does not have exactly one usable background ROI."""
+
+
 def _is_cache_corruption(exc: Exception) -> bool:
     message = str(exc).lower()
     return "blosc decompression" in message or (
@@ -76,6 +80,25 @@ class PipelineService:
             else sum(roi["class_name"] == class_name for roi in rois)
         )
         return roi_color(class_name, index)
+
+    def background_roi(self, project_id: str) -> dict[str, Any]:
+        backgrounds = [
+            roi for roi in self.db.list_rois(project_id)
+            if (
+                roi["visible"]
+                and roi["status"] == "accepted"
+                and roi["class_name"] == "background"
+            )
+        ]
+        if len(backgrounds) != 1:
+            if not backgrounds:
+                raise BackgroundRoiError(
+                    "Draw and accept one Background ROI before calculating traces."
+                )
+            raise BackgroundRoiError(
+                "Keep exactly one accepted visible Background ROI before calculating traces."
+            )
+        return backgrounds[0]
 
     def _geometry_overlaps_recording(
         self,
@@ -627,6 +650,8 @@ class PipelineService:
             parent_id=payload.get("parent_id"),
             color=payload.get("color") or self._next_roi_color(project_id, class_name),
         )
+        if class_name == "background":
+            self.db.delete_project_traces(project_id)
         return self.db.get_roi(roi_id)
 
     def update_roi(self, roi_id: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -639,7 +664,73 @@ class PipelineService:
                 **payload,
                 "color": self._next_roi_color(current["project_id"], class_name),
             }
-        return self.db.update_roi(roi_id, payload)
+        updated = self.db.update_roi(roi_id, payload)
+        if (
+            current["class_name"] == "background"
+            or updated["class_name"] == "background"
+            or "visible" in payload
+            or "status" in payload
+        ):
+            self.db.delete_project_traces(current["project_id"])
+        if (
+            not updated["visible"]
+            or updated["status"] != "accepted"
+            or updated["class_name"] not in PRESENTATION_CLASSES
+        ):
+            self.db.remove_analysis_roi(roi_id)
+        return updated
+
+    def save_analysis_roi(self, roi_id: str) -> dict[str, Any]:
+        roi = self.db.get_roi(roi_id)
+        if (
+            not roi["visible"]
+            or roi["status"] != "accepted"
+            or roi["class_name"] not in PRESENTATION_CLASSES
+        ):
+            raise ValueError(
+                "Save an accepted visible Soma, Axon, or Stim ROI for later analysis."
+            )
+        self.background_roi(roi["project_id"])
+        self.db.save_analysis_roi(roi_id, roi["project_id"])
+        return self.saved_analysis_payload()
+
+    def remove_analysis_roi(self, roi_id: str) -> dict[str, Any]:
+        self.db.remove_analysis_roi(roi_id)
+        return self.saved_analysis_payload()
+
+    def saved_analysis_payload(self) -> dict[str, Any]:
+        groups: dict[str, dict[str, Any]] = {}
+        for row in self.db.list_saved_analysis_rois():
+            project_id = row["project_id"]
+            group = groups.setdefault(
+                project_id,
+                {
+                    "project": {
+                        "id": project_id,
+                        "name": row["project_name"],
+                        "source_path": row["source_path"],
+                        "source_name": Path(row["source_path"]).name,
+                    },
+                    "rois": [],
+                },
+            )
+            group["rois"].append(
+                {
+                    "id": row["roi_id"],
+                    "label": row["label"],
+                    "class_name": row["class_name"],
+                    "color": row["color"],
+                    "created_at": row["created_at"],
+                }
+            )
+        projects = list(groups.values())
+        return {
+            "projects": projects,
+            "roi_ids": [
+                roi["id"] for project in projects for roi in project["rois"]
+            ],
+            "count": sum(len(project["rois"]) for project in projects),
+        }
 
     def _validate_roi_geometry(self, project_id: str, geometry: dict) -> None:
         recording = self.db.get_recording(project_id)
@@ -667,10 +758,10 @@ class PipelineService:
             if (
                 roi["visible"]
                 and roi["status"] == "accepted"
-                and roi["class_name"] in PRESENTATION_CLASSES
+                and roi["class_name"] in (*PRESENTATION_CLASSES, "background")
             )
         ]
-        if not rois:
+        if not any(roi["class_name"] in PRESENTATION_CLASSES for roi in rois):
             raise ValueError("Accept at least one soma, axon, or stim ROI first")
         return self.db.save_roi_layout(
             (name or f"{project['name']} ROI layout").strip(),
@@ -720,20 +811,36 @@ class PipelineService:
         baseline: tuple[float, float] | None = None,
         background_method: str = "local",
     ) -> dict[str, Any]:
-        existing = self.db.get_trace(roi_id)
-        if existing is not None and baseline is None and existing["method"] == background_method:
-            return existing
         project = self.db.get_project(project_id)
         recording = self.db.get_recording(project_id)
         roi = self.db.get_roi(roi_id)
+        if roi["class_name"] == "background":
+            raise BackgroundRoiError(
+                "Select a Soma, Axon, or Stim ROI to calculate fluorescence; "
+                "the Background ROI is used for subtraction."
+            )
         rois = self.db.list_rois(project_id, include_hidden=False)
         events = self.db.list_events(project_id)
         timestamps = np.asarray(recording["timestamps_s"], dtype=float)
         selected_baseline = baseline or default_baseline(timestamps, events)
+        background_roi = self.background_roi(project_id)
+        cache_method = (
+            f"manual_background:{background_roi['id']}:"
+            f"r{background_roi['revision']}:dff_v2"
+        )
+        existing = self.db.get_trace(roi_id)
+        if (
+            existing is not None
+            and existing["method"] == cache_method
+            and existing["baseline_start_s"] == selected_baseline[0]
+            and existing["baseline_end_s"] == selected_baseline[1]
+        ):
+            return existing
         try:
             trace = measure_trace(
                 str(Path(project["project_dir"]) / "movie.zarr"),
                 roi["geometry"],
+                background_roi["geometry"],
                 recording["timestamps_s"],
                 recording["pixel_size_um"] or 1.0,
                 recording["shifts"],
@@ -743,6 +850,7 @@ class PipelineService:
                     if item["status"] != "rejected"
                 ],
                 selected_baseline,
+                events,
                 background_method,
             )
         except RuntimeError as exc:
@@ -755,7 +863,7 @@ class PipelineService:
             ) from exc
         self.db.replace_trace(
             roi_id,
-            background_method,
+            cache_method,
             selected_baseline[0],
             selected_baseline[1],
             trace,

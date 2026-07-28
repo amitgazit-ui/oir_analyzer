@@ -41,6 +41,7 @@ ROI_COLOR_PALETTES = {
         "#c77dff",
         "#5a189a",
     ),
+    "background": ("#4d4d4d", "#737373", "#969696"),
     "axon_segment": ("#6baed6", "#9ecae1", "#c6dbef"),
     "punctum": ("#f16913", "#fd8d3c", "#fdae6b"),
     "unknown": ("#756bb1", "#9e9ac8", "#bcbddc"),

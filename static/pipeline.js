@@ -12,7 +12,9 @@ const state = {
   dragging: null,
   undo: [],
   redo: [],
-  layouts: []
+  layouts: [],
+  savedAnalysis: {projects: [], roi_ids: [], count: 0},
+  lastTraceRoiId: null
 };
 
 const $ = id => document.getElementById(id);
@@ -21,7 +23,8 @@ const ctx = canvas.getContext("2d");
 const traceCanvas = $("trace-canvas");
 const traceCtx = traceCanvas.getContext("2d");
 const presentationClasses = new Set(["soma","axon","stim"]);
-const colors = { soma:"#E41A1C", axon:"#377EB8", stim:"#984EA3", unknown:"#756BB1" };
+const displayClasses = new Set(["soma","axon","stim","background"]);
+const colors = { soma:"#E41A1C", axon:"#377EB8", stim:"#984EA3", background:"#4D4D4D", unknown:"#756BB1" };
 const roiColor = roi => roi?.color || colors[roi?.class_name] || colors.unknown;
 
 function setStatus(text, busy=false) {
@@ -200,7 +203,7 @@ async function loadProject(payload) {
   state.image = new Image();
   state.image.onload = () => { resizeCanvas(); resetView(); render(); };
   state.image.src = `/api/projects/${state.projectId}/preview.png?${Date.now()}`;
-  updateRoiList(); updateSelectionControls(); setStatus(state.project.status);
+  updateRoiList(); updateSelectionControls(); loadSavedAnalysis(false); setStatus(state.project.status);
 }
 
 async function analyze() {
@@ -244,7 +247,7 @@ function visibleRois() {
   const threshold = Number($("confidence-filter").value);
   const uncertain = $("show-uncertain").checked;
   return state.rois.filter(roi =>
-    presentationClasses.has(roi.class_name) &&
+    displayClasses.has(roi.class_name) &&
     roi.visible &&
     (uncertain || roi.confidence >= threshold)
   );
@@ -437,13 +440,32 @@ async function finishDrawing() {
 }
 function selectRoi(id) {
   state.selectedId=id; const roi=state.rois.find(r=>r.id===id);
+  state.lastTraceRoiId=null;
   $("roi-class").value=roi?.class_name||"soma"; $("roi-label").value=roi?.label||"";
-  updateSelectionControls(); updateRoiList(); render();
+  updateSelectionControls(); updateSaveAnalysisButton(); updateRoiList(); render();
   if (roi) loadTrace();
 }
 function updateSelectionControls() {
   const enabled=Boolean(state.selectedId);
   for (const id of ["accept-btn","reject-btn","save-roi-btn","delete-btn"]) $(id).disabled=!enabled;
+}
+function selectedRoiIsSaveable(){
+  const roi=state.rois.find(r=>r.id===state.selectedId);
+  return Boolean(
+    roi &&
+    roi.id===state.lastTraceRoiId &&
+    roi.visible &&
+    roi.status==="accepted" &&
+    presentationClasses.has(roi.class_name)
+  );
+}
+function updateSaveAnalysisButton(){
+  const button=$("save-analysis-btn");
+  if(!button)return;
+  const selected=state.rois.find(roi=>roi.id===state.selectedId);
+  const saved=selected && state.savedAnalysis.roi_ids?.includes(selected.id);
+  button.textContent=saved?"Saved for later analysis":"Save for later analysis";
+  button.disabled=!selectedRoiIsSaveable() || saved;
 }
 function updateRoiList() {
   const rois=visibleRois(); $("roi-count").textContent=rois.length;
@@ -465,7 +487,7 @@ async function quickDeleteRoi(id){
     const updated=await api(`/api/rois/${id}`,{method:"PATCH",body:JSON.stringify({visible:0})});
     state.rois[state.rois.findIndex(item=>item.id===id)]=updated;
     if(state.selectedId===id)state.selectedId=null;
-    updateRoiList();updateSelectionControls();
+    updateRoiList();updateSelectionControls();await loadSavedAnalysis(false);
   }catch(error){showError(error.message);}
 }
 async function patchSelected(changes) {
@@ -474,6 +496,7 @@ async function patchSelected(changes) {
   try {
     const updated=await api(`/api/rois/${roi.id}`,{method:"PATCH",body:JSON.stringify(changes)});
     state.rois[state.rois.findIndex(r=>r.id===roi.id)]=updated; selectRoi(updated.id);
+    await loadSavedAnalysis(false);
   } catch(error){showError(error.message);}
 }
 async function saveSelected() {
@@ -484,20 +507,25 @@ async function saveSelected() {
       label:$("roi-label").value||roi.label,status:"accepted"
     })});
     state.rois[state.rois.findIndex(r=>r.id===roi.id)]=updated; updateRoiList();
+    await loadSavedAnalysis(false);
   } catch(error){showError(error.message);}
 }
 
 async function loadTrace() {
   if(!state.selectedId)return; setStatus("Calculating trace",true);
+  state.lastTraceRoiId=null; updateSaveAnalysisButton();
   try {
-    const params=new URLSearchParams({background:$("background-method").value,baseline_start:$("baseline-start").value,baseline_end:$("baseline-end").value});
+    const params=new URLSearchParams({baseline_start:$("baseline-start").value,baseline_end:$("baseline-end").value});
     const response=await api(`/api/projects/${state.projectId}/rois/${state.selectedId}/trace?${params}`);
+    state.lastTraceRoiId=state.selectedId;
     drawTrace(response.data); setStatus("Review");
+    updateSaveAnalysisButton();
   } catch(error){
     if(error.data?.code==="cache_corrupt"){
       $("repair-cache-btn").classList.remove("hidden");
     }
     showError(error.message);
+    updateSaveAnalysisButton();
   }
 }
 function drawTrace(data) {
@@ -521,7 +549,68 @@ function drawTrace(data) {
   });traceCtx.stroke();
   for(const event of state.events){const px=pad.l+w*(event.start_s-x[0])/Math.max(x.at(-1)-x[0],1e-9);traceCtx.strokeStyle="#d68a18";traceCtx.beginPath();traceCtx.moveTo(px,pad.t);traceCtx.lineTo(px,pad.t+h);traceCtx.stroke();}
   traceCtx.fillStyle="#6c7b86";traceCtx.font="11px system-ui";traceCtx.fillText("ΔF/F",6,16);traceCtx.fillText(`${x[0].toFixed(1)} s`,pad.l,214);traceCtx.fillText(`${x.at(-1).toFixed(1)} s`,pad.l+w-32,214);
-  $("trace-stats").textContent=`F₀ ${Number(data.f0).toFixed(3)} · Area ${data.area_px} px · Peak ΔF/F ${Math.max(...finiteY).toFixed(4)} · ${data.background_method} background`;
+  const metrics=data.metrics||{};
+  const rawAmp=Number(metrics.raw_amplitude), dffAmp=Number(metrics.dff_amplitude), half=Number(metrics.t_half_s), tau=Number(metrics.tau_decay_s);
+  $("trace-stats").textContent=`F₀ ${Number(data.f0).toFixed(3)} · Area ${data.area_px} px · ΔF ${Number.isFinite(rawAmp)?rawAmp.toFixed(3):"n/a"} · ΔF/F amp ${Number.isFinite(dffAmp)?dffAmp.toFixed(4):"n/a"} · t½ ${Number.isFinite(half)?half.toFixed(3)+" s":"n/a"} · tau ${Number.isFinite(tau)?tau.toFixed(3)+" s":"n/a"}`;
+}
+
+async function loadSavedAnalysis(showStatus=true){
+  const list=$("saved-analysis-list");
+  if(!list)return;
+  if(showStatus)setStatus("Loading saved ROIs",true);
+  try{
+    state.savedAnalysis=await api("/api/saved-analysis");
+    $("saved-count").textContent=state.savedAnalysis.count||0;
+    $("mean-sem-btn").disabled=!(state.savedAnalysis.count>0);
+    list.innerHTML=(state.savedAnalysis.projects||[]).map(project=>{
+      const rois=project.rois.map(roi=>`<div class="saved-row">
+        <span class="roi-dot" style="background:${escapeHtml(roi.color||roiColor(roi))}"></span>
+        <span>${escapeHtml(roi.label)} <small>${escapeHtml(roi.class_name)} · ${escapeHtml(roi.id)}</small></span>
+        <button class="saved-remove" data-remove-saved="${escapeHtml(roi.id)}" title="Remove saved ROI" aria-label="Remove ${escapeHtml(roi.label)}">×</button>
+      </div>`).join("");
+      return `<section class="saved-project">
+        <strong>${escapeHtml(project.project.name)}</strong>
+        <small>${escapeHtml(project.project.source_name)}</small>
+        ${rois}
+      </section>`;
+    }).join("") || "<em>No saved ROIs yet</em>";
+    document.querySelectorAll("[data-remove-saved]").forEach(button=>button.addEventListener("click",()=>removeSavedAnalysisRoi(button.dataset.removeSaved)));
+    updateSaveAnalysisButton();
+    if(showStatus)setStatus("Review");
+  }catch(error){showError(error.message);}
+}
+async function saveCurrentRoiForAnalysis(){
+  if(!state.selectedId)return;
+  const button=$("save-analysis-btn"), original=button.textContent;
+  try{
+    clearError();button.disabled=true;button.textContent="Saving...";
+    state.savedAnalysis=await api("/api/saved-analysis",{method:"POST",body:JSON.stringify({roi_id:state.selectedId})});
+    await loadSavedAnalysis(false);
+    setStatus("Saved ROI for later analysis");
+  }catch(error){showError(error.message);}
+  finally{button.textContent=original;updateSaveAnalysisButton();}
+}
+async function removeSavedAnalysisRoi(roiId){
+  try{
+    clearError();
+    state.savedAnalysis=await api(`/api/saved-analysis/${roiId}`,{method:"DELETE"});
+    await loadSavedAnalysis(false);
+    setStatus("Removed saved ROI");
+  }catch(error){showError(error.message);}
+}
+async function exportSavedMeanSem(){
+  const button=$("mean-sem-btn"), original=button.textContent;
+  try{
+    clearError();button.disabled=true;button.textContent="Building...";
+    setStatus("Building aggregate workbook",true);
+    const result=await api("/api/aggregate/export",{method:"POST",body:"{}"});
+    const link=document.createElement("a");
+    link.href=`${result.download_url}?download=${Date.now()}`;
+    link.download=result.filename||"saved_roi_mean_sem.xlsx";
+    document.body.appendChild(link);link.click();link.remove();
+    setStatus("Aggregate downloaded");
+  }catch(error){showError(error.message);}
+  finally{button.textContent=original;await loadSavedAnalysis(false);}
 }
 
 function updateUndoButtons(){ $("undo-btn").disabled=!state.undo.length; $("redo-btn").disabled=!state.redo.length; }
@@ -605,7 +694,7 @@ async function restoreHistory(from,to){
     await Promise.all(requests);
     state.rois=target;
     if(!state.rois.some(roi=>roi.id===state.selectedId))state.selectedId=null;
-    updateUndoButtons();updateRoiList();updateSelectionControls();setStatus("Review");
+    updateUndoButtons();updateRoiList();updateSelectionControls();await loadSavedAnalysis(false);setStatus("Review");
     if(state.selectedId)loadTrace();
   }catch(error){
     from.push(target);to.pop();showError(error.message);
@@ -628,6 +717,8 @@ $("delete-btn").addEventListener("click",()=>patchSelected({visible:0}));
 $("save-roi-btn").addEventListener("click",saveSelected);
 $("save-layout-btn").addEventListener("click",saveCurrentLayout);
 $("apply-layout-btn").addEventListener("click",applyCurrentLayout);
+$("save-analysis-btn").addEventListener("click",saveCurrentRoiForAnalysis);
+$("mean-sem-btn").addEventListener("click",exportSavedMeanSem);
 $("trace-refresh").addEventListener("click",loadTrace);
 $("repair-cache-btn").addEventListener("click",repairCachedMovie);
 $("event-save").addEventListener("click",async()=>{
@@ -648,11 +739,11 @@ $("export-btn").addEventListener("click",async()=>{
     const result=await api(`/api/projects/${state.projectId}/export`,{method:"POST",body:"{}"});
     const link=document.createElement("a");
     link.href=`${result.download_url}?download=${Date.now()}`;
-    link.download="fluorescence_results.zip";
+    link.download=result.filename||"fluorescence_results.zip";
     document.body.appendChild(link);link.click();link.remove();
     setStatus("Export downloaded");
   }catch(error){showError(error.message);}
   finally{button.disabled=false;button.textContent=originalText;}
 });
 window.addEventListener("resize",()=>{resizeCanvas();render();});
-Promise.all([loadFiles(),loadProjects(),loadLayouts()]).catch(error=>showError(error.message));
+Promise.all([loadFiles(),loadProjects(),loadLayouts(),loadSavedAnalysis(false)]).catch(error=>showError(error.message));

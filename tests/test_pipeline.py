@@ -16,7 +16,7 @@ from oir_pipeline.calibration import compare_vendor_trace, mask_metrics
 from oir_pipeline.colors import HIGH_CONTRAST_COLORS, PRESENTATION_CLASSES
 from oir_pipeline.config import PipelineConfig, _resolve_data_root
 from oir_pipeline.db import Database
-from oir_pipeline.exports import build_combined_presentation, build_export
+from oir_pipeline.exports import build_aggregate_export, build_combined_presentation, build_export
 from oir_pipeline.exports import _finite_mean, _finite_median, _finite_peak_index
 from oir_pipeline.geometry import (
     geometry_to_mask,
@@ -28,12 +28,13 @@ from oir_pipeline.ingest import (
     _quantity_seconds,
     _unsupported_recording_message,
 )
+from oir_pipeline.kinetics import KineticsParameters, analyze_kinetics
 from oir_pipeline.processing import (
     DetectionParameters,
     detect_structures,
     suppress_overlapping_axons,
 )
-from oir_pipeline.service import CacheCorruptionError, PipelineService
+from oir_pipeline.service import BackgroundRoiError, CacheCorruptionError, PipelineService
 from oir_pipeline.synthetic import generate_synthetic_movie
 from oir_pipeline.zarr_compat import zarr
 
@@ -265,7 +266,129 @@ class CalibrationTests(unittest.TestCase):
         self.assertEqual(metrics["precision"], 1)
 
 
+class KineticsTests(unittest.TestCase):
+    def test_nonlinear_rise_and_decay_fit_free_yinf(self):
+        time = np.linspace(0, 30, 61)
+        dff = np.zeros_like(time)
+        stim = 5.0
+        peak_time = 11.0
+        baseline = 0.1
+        peak = 1.25
+        yinf = 0.35
+        rise = (time >= stim) & (time <= peak_time)
+        dff[time < stim] = baseline
+        dff[rise] = baseline + (peak - baseline) * (
+            1 - np.exp(-(time[rise] - stim) / 1.8)
+        )
+        dff[rise] *= peak / dff[rise][-1]
+        decay = time > peak_time
+        dff[decay] = yinf + (peak - yinf) * np.exp(
+            -(time[decay] - peak_time) / 5.0
+        )
+
+        rows = analyze_kinetics(
+            time,
+            dff,
+            (0, stim),
+            [{"label": "Stimulus", "start_s": stim, "end_s": None}],
+            KineticsParameters(min_r2=0.5, smoothing_frames=1),
+        )
+
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["rise_fit_status"], "Valid")
+        self.assertEqual(row["decay_fit_status"], "Valid")
+        self.assertAlmostEqual(row["decay_yinf"], yinf, delta=0.12)
+        self.assertAlmostEqual(
+            row["fitted_amplitude"], peak - row["decay_yinf"], places=6
+        )
+        self.assertGreater(row["tau_rise_s"], 0)
+        self.assertGreater(row["tau_decay_s"], 0)
+        self.assertTrue(row["rise_fit"]["time_s"])
+        self.assertTrue(row["decay_fit"]["time_s"])
+
+    def test_decay_fit_stops_before_next_stimulation(self):
+        time = np.linspace(0, 30, 61)
+        dff = np.zeros_like(time)
+        first = 5.0
+        second = 16.0
+        peak_time = 8.0
+        dff[time < first] = 0.0
+        rising = (time >= first) & (time <= peak_time)
+        dff[rising] = 1 - np.exp(-(time[rising] - first) / 1.0)
+        decaying = (time > peak_time) & (time < second)
+        dff[decaying] = 0.2 + 0.8 * np.exp(
+            -(time[decaying] - peak_time) / 3.0
+        )
+        dff[time >= second] = 3.0
+
+        row = analyze_kinetics(
+            time,
+            dff,
+            (0, first),
+            [
+                {"label": "Stim 1", "start_s": first, "end_s": None},
+                {"label": "Stim 2", "start_s": second, "end_s": None},
+            ],
+            KineticsParameters(min_r2=0.0, smoothing_frames=1),
+        )[0]
+
+        self.assertLessEqual(max(row["decay_fit"]["time_s"]), second)
+        self.assertLess(row["decay_yinf"], 1.0)
+
+    def test_smoothed_peak_detection_fits_original_trace(self):
+        time = np.arange(0, 12, dtype=float)
+        dff = np.array([0, 0, 0, 0.2, 0.5, 0.9, 0.88, 0.7, 0.5, 0.3, 0.2, 0.1])
+        noisy = dff.copy()
+        noisy[4] = 1.3
+
+        row = analyze_kinetics(
+            time,
+            noisy,
+            (0, 2),
+            [{"label": "Stimulus", "start_s": 2.0, "end_s": None}],
+            KineticsParameters(min_r2=0.0, smoothing_frames=3),
+        )[0]
+
+        self.assertEqual(row["peak_frame"], 5)
+        self.assertAlmostEqual(row["peak_dff"], noisy[5])
+
+    def test_low_r2_is_reported(self):
+        rng = np.random.default_rng(5)
+        time = np.linspace(0, 20, 41)
+        dff = rng.normal(0, 0.1, size=time.size)
+        dff[10] = 1.0
+
+        row = analyze_kinetics(
+            time,
+            dff,
+            (0, 4),
+            [{"label": "Stimulus", "start_s": 4.0, "end_s": None}],
+            KineticsParameters(min_r2=0.99, smoothing_frames=1),
+        )[0]
+
+        self.assertIn(
+            row["fit_status"],
+            {"Low R²", "Not enough points", "Peak at window end", "Invalid amplitude"},
+        )
+
+
 class SyntheticServiceTests(unittest.TestCase):
+    def add_background_roi(self, service: PipelineService, project_id: str) -> dict:
+        return service.add_roi(
+            project_id,
+            {
+                "class_name": "background",
+                "label": "Background",
+                "geometry": {
+                    "type": "ellipse",
+                    "center": [35, 220],
+                    "radii": [12, 12],
+                    "rotation": 0,
+                },
+            },
+        )
+
     def test_available_files_include_folder_labels(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -377,6 +500,7 @@ class SyntheticServiceTests(unittest.TestCase):
             project_id = payload["project"]["id"]
             project = service.db.get_project(project_id)
             truth = generate_synthetic_movie(seed=9)
+            self.add_background_roi(service, project_id)
             roi = service.add_roi(project_id, truth.rois[0])
             Path(project["source_path"]).touch()
             store_path = Path(project["project_dir"]) / "movie.zarr"
@@ -459,11 +583,30 @@ class SyntheticServiceTests(unittest.TestCase):
             payload = service.create_synthetic_project(seed=11)
             project_id = payload["project"]["id"]
             truth = generate_synthetic_movie(seed=11)
+            self.add_background_roi(service, project_id)
             roi = service.add_roi(project_id, truth.rois[0])
             trace = service.get_or_measure_trace(project_id, roi["id"])
             self.assertEqual(len(trace["data"]["time_s"]), truth.movie.shape[0])
             self.assertTrue(np.isfinite(trace["data"]["dff"]).all())
             self.assertGreater(max(trace["data"]["dff"]), 0.05)
+            data = trace["data"]
+            times = np.asarray(data["time_s"], dtype=float)
+            corrected = np.asarray(data["corrected"], dtype=float)
+            baseline = (
+                (times >= data["baseline_start_s"])
+                & (times <= data["baseline_end_s"])
+            )
+            expected_f0 = corrected[baseline].mean()
+            np.testing.assert_allclose(data["f0"], expected_f0, rtol=1e-6)
+            np.testing.assert_allclose(
+                np.asarray(data["dff"], dtype=float),
+                (corrected - expected_f0) / expected_f0,
+                rtol=1e-6,
+            )
+            self.assertIn("raw_amplitude", data["metrics"])
+            self.assertIn("dff_amplitude", data["metrics"])
+            self.assertIn("t_half_s", data["metrics"])
+            self.assertIn("tau_decay_s", data["metrics"])
 
             axon = service.add_roi(
                 project_id,
@@ -535,23 +678,25 @@ class SyntheticServiceTests(unittest.TestCase):
                 source="legacy",
             )
             archive = build_export(service, project_id)
+            self.assertEqual(archive.name, "synthetic_11_results.zip")
             with zipfile.ZipFile(archive) as bundle:
                 self.assertEqual(
                     set(bundle.namelist()),
                     {
-                        "fluorescence_results.xlsx",
-                        "roi_overlay.png",
-                        "raw_f_graph.png",
-                        "dff_graph.png",
+                        "synthetic_11_fluorescence_results.xlsx",
+                        "synthetic_11_roi_overlay.png",
+                        "synthetic_11_raw_f_graph.png",
+                        "synthetic_11_dff_graph.png",
                     },
                 )
                 workbook_path = root / "results.xlsx"
                 workbook_path.write_bytes(
-                    bundle.read("fluorescence_results.xlsx")
+                    bundle.read("synthetic_11_fluorescence_results.xlsx")
                 )
             workbook = load_workbook(workbook_path, read_only=False)
             self.assertIn("Raw Traces", workbook.sheetnames)
             self.assertIn("dF_F", workbook.sheetnames)
+            self.assertIn("ROI Metrics", workbook.sheetnames)
             self.assertIn("Axon Distance", workbook.sheetnames)
             self.assertIn("Axon Segment Details", workbook.sheetnames)
             self.assertEqual(len(workbook["Raw Traces"]._charts), 1)
@@ -569,6 +714,7 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertTrue(raw_headers[2].startswith("raw_soma1__Soma_truth__roi_"))
             self.assertTrue(any(header.startswith("raw_axon1__") for header in raw_headers))
             self.assertTrue(any(header.startswith("raw_stim1__") for header in raw_headers))
+            self.assertFalse(any("background" in header for header in raw_headers))
             self.assertFalse(any("neurite" in header for header in raw_headers))
             self.assertFalse(any("synapse" in header for header in raw_headers))
             self.assertIn("Trace Map", workbook.sheetnames)
@@ -600,6 +746,14 @@ class SyntheticServiceTests(unittest.TestCase):
             )
             self.assertGreater(workbook["Axon Distance"].max_row, 1)
 
+            metric_headers = [
+                cell.value for cell in workbook["ROI Metrics"][1]
+            ]
+            self.assertIn("raw_amplitude", metric_headers)
+            self.assertIn("dff_amplitude", metric_headers)
+            self.assertIn("t_half_s", metric_headers)
+            self.assertIn("tau_decay_s", metric_headers)
+
             with self.assertRaisesRegex(ValueError, "must overlap"):
                 service.add_roi(
                     project_id,
@@ -614,6 +768,133 @@ class SyntheticServiceTests(unittest.TestCase):
                         },
                     },
                 )
+
+    def test_trace_requires_exactly_one_background_roi(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            service = PipelineService(
+                PipelineConfig(
+                    root=root,
+                    data_roots=(root,),
+                    java_home=Path(
+                        "/Library/Java/JavaVirtualMachines/"
+                        "amazon-corretto-11.jdk/Contents/Home"
+                    ),
+                )
+            )
+            payload = service.create_synthetic_project(seed=13)
+            project_id = payload["project"]["id"]
+            truth = generate_synthetic_movie(seed=13)
+            roi = service.add_roi(project_id, truth.rois[0])
+            with self.assertRaises(BackgroundRoiError):
+                service.get_or_measure_trace(project_id, roi["id"])
+            self.add_background_roi(service, project_id)
+            second = self.add_background_roi(service, project_id)
+            with self.assertRaises(BackgroundRoiError):
+                service.get_or_measure_trace(project_id, roi["id"])
+            service.update_roi(second["id"], {"visible": 0})
+            trace = service.get_or_measure_trace(project_id, roi["id"])
+            self.assertIn("manual_background", trace["data"])
+
+    def test_aggregate_export_selected_rois_mean_sem_and_graphs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            service = PipelineService(
+                PipelineConfig(
+                    root=root,
+                    data_roots=(root,),
+                    java_home=Path(
+                        "/Library/Java/JavaVirtualMachines/"
+                        "amazon-corretto-11.jdk/Contents/Home"
+                    ),
+                )
+            )
+            selected_ids = []
+            for seed in (41, 42):
+                payload = service.create_synthetic_project(seed=seed)
+                project_id = payload["project"]["id"]
+                truth = generate_synthetic_movie(seed=seed)
+                self.add_background_roi(service, project_id)
+                selected_ids.append(service.add_roi(project_id, truth.rois[0])["id"])
+            path = build_aggregate_export(service, selected_ids)
+            self.assertEqual(path.name, "saved_roi_mean_sem.xlsx")
+            workbook = load_workbook(path, read_only=False)
+            self.assertIn("Selected ROI Traces", workbook.sheetnames)
+            self.assertIn("Mean SEM Raw", workbook.sheetnames)
+            self.assertIn("Mean SEM dF_F", workbook.sheetnames)
+            self.assertIn("ROI Metrics", workbook.sheetnames)
+            self.assertIn("All ROI Graph", workbook.sheetnames)
+            self.assertIn("Mean SEM Graph", workbook.sheetnames)
+            self.assertEqual(len(workbook["All ROI Graph"]._charts), 1)
+            self.assertEqual(len(workbook["Mean SEM Graph"]._charts), 1)
+            selected_rows = list(workbook["Selected ROI Traces"].values)
+            exported_ids = {row[3] for row in selected_rows[1:]}
+            self.assertEqual(exported_ids, set(selected_ids))
+            sem_rows = list(workbook["Mean SEM dF_F"].values)
+            self.assertEqual(sem_rows[0], ("frame", "mean", "sem", "n"))
+            self.assertGreater(sem_rows[1][3], 0)
+
+    def test_saved_analysis_rois_persist_dedupe_validate_and_remove(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            service = PipelineService(
+                PipelineConfig(
+                    root=root,
+                    data_roots=(root,),
+                    java_home=Path(
+                        "/Library/Java/JavaVirtualMachines/"
+                        "amazon-corretto-11.jdk/Contents/Home"
+                    ),
+                )
+            )
+            payload = service.create_synthetic_project(seed=51)
+            project_id = payload["project"]["id"]
+            truth = generate_synthetic_movie(seed=51)
+            background = self.add_background_roi(service, project_id)
+            roi = service.add_roi(project_id, truth.rois[0])
+            punctum = service.add_roi(project_id, truth.rois[2])
+
+            with self.assertRaisesRegex(ValueError, "Soma, Axon, or Stim"):
+                service.save_analysis_roi(background["id"])
+            with self.assertRaisesRegex(ValueError, "Soma, Axon, or Stim"):
+                service.save_analysis_roi(punctum["id"])
+
+            first = service.save_analysis_roi(roi["id"])
+            second = service.save_analysis_roi(roi["id"])
+            self.assertEqual(first["count"], 1)
+            self.assertEqual(second["count"], 1)
+            self.assertEqual(second["roi_ids"], [roi["id"]])
+            self.assertEqual(second["projects"][0]["project"]["source_name"], "synthetic_51.oir")
+
+            aggregate = build_aggregate_export(service, service.db.saved_analysis_roi_ids())
+            rows = list(load_workbook(aggregate)["Selected ROI Traces"].values)
+            exported_ids = {row[3] for row in rows[1:]}
+            self.assertEqual(exported_ids, {roi["id"]})
+
+            removed = service.remove_analysis_roi(roi["id"])
+            self.assertEqual(removed["count"], 0)
+
+    def test_saved_analysis_entries_are_removed_when_roi_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            service = PipelineService(
+                PipelineConfig(
+                    root=root,
+                    data_roots=(root,),
+                    java_home=Path(
+                        "/Library/Java/JavaVirtualMachines/"
+                        "amazon-corretto-11.jdk/Contents/Home"
+                    ),
+                )
+            )
+            payload = service.create_synthetic_project(seed=52)
+            project_id = payload["project"]["id"]
+            truth = generate_synthetic_movie(seed=52)
+            self.add_background_roi(service, project_id)
+            roi = service.add_roi(project_id, truth.rois[0])
+            service.save_analysis_roi(roi["id"])
+            service.update_roi(roi["id"], {"status": "rejected"})
+            self.assertEqual(service.saved_analysis_payload()["count"], 0)
 
     def test_combined_presentation_has_one_slide_per_project(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -630,6 +911,7 @@ class SyntheticServiceTests(unittest.TestCase):
             for seed in (31, 32):
                 payload = service.create_synthetic_project(seed=seed)
                 truth = generate_synthetic_movie(seed=seed)
+                self.add_background_roi(service, payload["project"]["id"])
                 service.add_roi(payload["project"]["id"], truth.rois[0])
 
             path, slide_count, skipped_count = build_combined_presentation(service)

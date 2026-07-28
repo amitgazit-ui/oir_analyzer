@@ -30,12 +30,15 @@ from .geometry import (
     shifted_mask,
     split_polyline,
 )
+from .kinetics import KINETICS_HEADERS, kinetics_export_row
 from .render import overlay_png
 from .traces import default_baseline
 from .zarr_compat import zarr
 
 
 def _safe_number(value):
+    if value is None:
+        return None
     numeric = float(value)
     return numeric if math.isfinite(numeric) else None
 
@@ -61,6 +64,62 @@ def _finite_peak_index(values: np.ndarray, mask: np.ndarray | None = None) -> in
     if not indices.size:
         return None
     return int(indices[np.argmax(data[indices])])
+
+
+def _sem(values: np.ndarray) -> float | None:
+    finite = np.asarray(values, dtype=float)
+    finite = finite[np.isfinite(finite)]
+    if not finite.size:
+        return None
+    if finite.size == 1:
+        return 0.0
+    return float(finite.std(ddof=1) / math.sqrt(finite.size))
+
+
+def _roi_metrics_row(project: dict, roi: dict, data: dict) -> list:
+    metrics = data.get("metrics") or {}
+    return [
+        project["id"],
+        project["name"],
+        Path(project["source_path"]).name,
+        roi["id"],
+        roi["label"],
+        roi["class_name"],
+        _safe_number(data.get("f0")),
+        _safe_number(metrics.get("baseline_corrected")),
+        _safe_number(metrics.get("baseline_dff")),
+        _safe_number(metrics.get("raw_amplitude")),
+        _safe_number(metrics.get("dff_amplitude")),
+        metrics.get("peak_frame"),
+        _safe_number(metrics.get("peak_time_s")),
+        _safe_number(metrics.get("t_half_s")),
+        _safe_number(metrics.get("tau_decay_s")),
+        _safe_number(data.get("baseline_start_s")),
+        _safe_number(data.get("baseline_end_s")),
+        _safe_number(metrics.get("stimulus_start_s")),
+    ]
+
+
+ROI_METRIC_HEADERS = [
+    "project_id",
+    "project_name",
+    "source_file",
+    "roi_id",
+    "label",
+    "class",
+    "f0",
+    "baseline_corrected",
+    "baseline_dff",
+    "raw_amplitude",
+    "dff_amplitude",
+    "peak_frame",
+    "peak_time_s",
+    "t_half_s",
+    "tau_decay_s",
+    "baseline_start_s",
+    "baseline_end_s",
+    "stimulus_start_s",
+]
 
 
 def _trace_column_names(rois: list[dict], prefix: str) -> dict[str, str]:
@@ -148,6 +207,19 @@ def _add_trace_chart(
         series.graphicalProperties.line.solidFill = _series_color(roi, color_index)
         series.graphicalProperties.line.width = 22000
     sheet.add_chart(chart, f"A{row_count + 4}")
+
+
+def _append_kinetics_sheet(workbook: Workbook, traces: list[tuple[dict, dict]]) -> None:
+    sheet = workbook.create_sheet("Kinetics")
+    sheet.append(KINETICS_HEADERS)
+    for cell in sheet[1]:
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.fill = PatternFill("solid", fgColor="28527A")
+    for roi, data in traces:
+        for item in data.get("kinetics") or []:
+            sheet.append(kinetics_export_row(roi, item))
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
 
 
 def _geometry_center(geometry: dict) -> np.ndarray:
@@ -354,7 +426,7 @@ def _virtual_axon_distance_rows(
     for descriptor in descriptors:
         raw = np.asarray(descriptor["raw"], dtype=float)
         corrected = raw - np.asarray(descriptor["bg"], dtype=float)
-        f0 = _finite_median(corrected[baseline])
+        f0 = _finite_mean(corrected[baseline])
         if f0 is None:
             dff = np.full_like(corrected, np.nan)
         else:
@@ -721,6 +793,203 @@ def build_combined_presentation(
     return output_path, len(projects), skipped
 
 
+def _write_header(sheet, headers: list[str]) -> None:
+    sheet.append(headers)
+    for cell in sheet[1]:
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.fill = PatternFill("solid", fgColor="28527A")
+
+
+def _trace_label(project: dict, roi: dict) -> str:
+    source = Path(project["source_path"]).stem
+    label = re.sub(r"[^a-zA-Z0-9]+", "_", roi["label"]).strip("_") or "roi"
+    return f"{source}__{roi['class_name']}__{label}__roi_{roi['id']}"
+
+
+def _source_stem(project: dict) -> str:
+    return Path(project["source_path"]).stem
+
+
+def _write_mean_sem_sheet(
+    sheet,
+    traces: list[tuple[dict, dict, dict]],
+    value_key: str,
+) -> None:
+    _write_header(sheet, ["frame", "mean", "sem", "n"])
+    maximum = max((len(data[value_key]) for _project, _roi, data in traces), default=0)
+    for frame in range(maximum):
+        values = []
+        for _project, _roi, data in traces:
+            if frame < len(data[value_key]):
+                values.append(data[value_key][frame])
+        finite = np.asarray(values, dtype=float)
+        finite = finite[np.isfinite(finite)]
+        sheet.append(
+            [
+                frame,
+                float(finite.mean()) if finite.size else None,
+                _sem(finite),
+                int(finite.size),
+            ]
+        )
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+
+
+def _write_all_roi_graph_sheet(
+    workbook: Workbook,
+    traces: list[tuple[dict, dict, dict]],
+) -> None:
+    sheet = workbook.create_sheet("All ROI Graph")
+    labels = [_trace_label(project, roi) for project, roi, _data in traces]
+    _write_header(sheet, ["frame"] + labels)
+    maximum = max((len(data["dff"]) for _project, _roi, data in traces), default=0)
+    for frame in range(maximum):
+        sheet.append(
+            [frame]
+            + [
+                _safe_number(data["dff"][frame]) if frame < len(data["dff"]) else None
+                for _project, _roi, data in traces
+            ]
+        )
+    if maximum and traces:
+        chart = LineChart()
+        chart.title = "All selected ROI dF/F traces"
+        chart.x_axis.title = "Frame"
+        chart.y_axis.title = "dF/F"
+        chart.height = 12
+        chart.width = 24
+        data_ref = Reference(
+            sheet, min_col=2, max_col=len(traces) + 1, min_row=1, max_row=maximum + 1
+        )
+        frames_ref = Reference(sheet, min_col=1, min_row=2, max_row=maximum + 1)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(frames_ref)
+        sheet.add_chart(chart, f"A{maximum + 4}")
+
+
+def _write_mean_sem_graph_sheet(workbook: Workbook) -> None:
+    source = workbook["Mean SEM dF_F"]
+    graph = workbook.create_sheet("Mean SEM Graph")
+    _write_header(graph, ["frame", "mean", "mean_plus_sem", "mean_minus_sem"])
+    for row in source.iter_rows(min_row=2, values_only=True):
+        frame, mean, sem, _n = row
+        graph.append(
+            [
+                frame,
+                mean,
+                mean + sem if mean is not None and sem is not None else None,
+                mean - sem if mean is not None and sem is not None else None,
+            ]
+        )
+    maximum = graph.max_row - 1
+    if maximum > 0:
+        chart = LineChart()
+        chart.title = "Mean dF/F ± SEM"
+        chart.x_axis.title = "Frame"
+        chart.y_axis.title = "dF/F"
+        chart.height = 12
+        chart.width = 18
+        data_ref = Reference(graph, min_col=2, max_col=4, min_row=1, max_row=maximum + 1)
+        frames_ref = Reference(graph, min_col=1, min_row=2, max_row=maximum + 1)
+        chart.add_data(data_ref, titles_from_data=True)
+        chart.set_categories(frames_ref)
+        for index, series in enumerate(chart.series):
+            series.graphicalProperties.line.solidFill = (
+                "087F76" if index == 0 else "9EC9C3"
+            )
+            series.graphicalProperties.line.width = 26000 if index == 0 else 13000
+        graph.add_chart(chart, f"A{maximum + 4}")
+
+
+def build_aggregate_export(
+    service: "PipelineService",
+    selected_roi_ids: list[str],
+) -> Path:
+    if not selected_roi_ids:
+        raise ValueError("Select at least one ROI for aggregate export.")
+    traces: list[tuple[dict, dict, dict]] = []
+    for roi_id in selected_roi_ids:
+        roi = service.db.get_roi(roi_id)
+        if roi["class_name"] == "background":
+            continue
+        if not roi["visible"] or roi["status"] != "accepted":
+            continue
+        project = service.db.get_project(roi["project_id"])
+        try:
+            service.background_roi(project["id"])
+            trace = service.get_or_measure_trace(project["id"], roi_id)
+        except ValueError as exc:
+            raise ValueError(
+                f"{Path(project['source_path']).name}: {exc}"
+            ) from exc
+        traces.append((project, roi, trace["data"]))
+    if not traces:
+        raise ValueError("No selected accepted visible signal ROIs are available.")
+
+    workbook = Workbook()
+    trace_sheet = workbook.active
+    trace_sheet.title = "Selected ROI Traces"
+    trace_headers = [
+        "project_id",
+        "project_name",
+        "source_file",
+        "roi_id",
+        "label",
+        "class",
+        "frame",
+        "time_s",
+        "raw",
+        "manual_background",
+        "corrected",
+        "dff",
+    ]
+    _write_header(trace_sheet, trace_headers)
+    for project, roi, data in traces:
+        for frame, time_s in enumerate(data["time_s"]):
+            trace_sheet.append(
+                [
+                    project["id"],
+                    project["name"],
+                    Path(project["source_path"]).name,
+                    roi["id"],
+                    roi["label"],
+                    roi["class_name"],
+                    frame,
+                    _safe_number(time_s),
+                    _safe_number(data["raw"][frame]),
+                    _safe_number(data["manual_background"][frame]),
+                    _safe_number(data["corrected"][frame]),
+                    _safe_number(data["dff"][frame]),
+                ]
+            )
+    trace_sheet.freeze_panes = "A2"
+    trace_sheet.auto_filter.ref = trace_sheet.dimensions
+
+    raw_sheet = workbook.create_sheet("Mean SEM Raw")
+    _write_mean_sem_sheet(raw_sheet, traces, "corrected")
+    dff_sheet = workbook.create_sheet("Mean SEM dF_F")
+    _write_mean_sem_sheet(dff_sheet, traces, "dff")
+
+    metric_sheet = workbook.create_sheet("ROI Metrics")
+    _write_header(metric_sheet, ROI_METRIC_HEADERS)
+    for project, roi, data in traces:
+        metric_sheet.append(_roi_metrics_row(project, roi, data))
+    metric_sheet.freeze_panes = "A2"
+    metric_sheet.auto_filter.ref = metric_sheet.dimensions
+
+    _write_all_roi_graph_sheet(workbook, traces)
+    _write_mean_sem_graph_sheet(workbook)
+    _append_kinetics_sheet(
+        workbook,
+        [(roi, data) for _project, roi, data in traces],
+    )
+
+    output_path = service.config.instance_dir / "saved_roi_mean_sem.xlsx"
+    workbook.save(output_path)
+    return output_path
+
+
 def build_export(service: "PipelineService", project_id: str) -> Path:
     project = service.db.get_project(project_id)
     recording = service.db.get_recording(project_id)
@@ -729,6 +998,7 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     project_dir = Path(project["project_dir"])
     export_dir = project_dir / "export"
     export_dir.mkdir(parents=True, exist_ok=True)
+    source_stem = _source_stem(project)
 
     metadata_headers = [
         "roi_id",
@@ -747,7 +1017,7 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
         _included_presentation_rois(rois),
         recording,
     )
-    overlay_path = export_dir / "roi_overlay.png"
+    overlay_path = export_dir / f"{source_stem}_roi_overlay.png"
     overlay_path.write_bytes(
         overlay_png(
             str(project_dir / "movie.zarr"),
@@ -767,6 +1037,7 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
                     index,
                     time_s,
                     data["raw"][index],
+                    data["manual_background"][index],
                     data["local_background"][index],
                     data["global_background"][index],
                     data["corrected"][index],
@@ -781,6 +1052,7 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
         "frame",
         "time_s",
         "raw",
+        "manual_background",
         "local_background",
         "global_background",
         "corrected",
@@ -808,8 +1080,8 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
         len(dff_headers),
         "dF/F traces",
     )
-    raw_plot_path = export_dir / "raw_f_graph.png"
-    dff_plot_path = export_dir / "dff_graph.png"
+    raw_plot_path = export_dir / f"{source_stem}_raw_f_graph.png"
+    dff_plot_path = export_dir / f"{source_stem}_dff_graph.png"
     _write_trace_plot(
         traces,
         "raw",
@@ -835,6 +1107,16 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     for row in trace_rows:
         traces_sheet.append(row)
     traces_sheet.freeze_panes = "A2"
+
+    metric_sheet = workbook.create_sheet("ROI Metrics")
+    metric_sheet.append(ROI_METRIC_HEADERS)
+    for cell in metric_sheet[1]:
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.fill = PatternFill("solid", fgColor="28527A")
+    for roi, data in traces:
+        metric_sheet.append(_roi_metrics_row(project, roi, data))
+    metric_sheet.freeze_panes = "A2"
+    metric_sheet.auto_filter.ref = metric_sheet.dimensions
 
     trace_map_sheet = workbook.create_sheet("Trace Map")
     trace_map_sheet.append(
@@ -938,10 +1220,11 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     )
     qc_sheet.append(["Pending ROIs", sum(r["status"] == "pending" for r in rois)])
     qc_sheet.append(["Rejected ROIs", sum(r["status"] == "rejected" for r in rois)])
-    workbook_path = export_dir / "fluorescence_results.xlsx"
+    _append_kinetics_sheet(workbook, traces)
+    workbook_path = export_dir / f"{source_stem}_fluorescence_results.xlsx"
     workbook.save(workbook_path)
 
-    zip_path = project_dir / f"{project_id}_results.zip"
+    zip_path = project_dir / f"{source_stem}_results.zip"
     export_paths = (
         workbook_path,
         overlay_path,

@@ -15,6 +15,7 @@
     </div>
     <div class="header-actions">
       <span id="status-pill" class="pill">Ready</span>
+      <button id="mean-sem-btn" class="button secondary" disabled>Mean ± SEM <span id="saved-count">0</span></button>
       <button id="export-btn" class="button secondary" disabled title="Exports accepted, visible ROIs">Export results</button>
     </div>
   </header>
@@ -96,6 +97,7 @@
             <option value="soma">Soma</option>
             <option value="axon">Axon</option>
             <option value="stim">Stim area</option>
+            <option value="background">Background</option>
           </select>
           <input id="roi-label" type="text" placeholder="ROI label">
           <div class="button-row">
@@ -117,6 +119,11 @@
           <select id="layout-select"><option value="">No saved layouts</option></select>
           <button id="apply-layout-btn" class="button ghost" disabled>Apply layout to this recording</button>
           <p class="microcopy">Saved soma, axon, and stim ROIs are copied to the new recording and remain movable.</p>
+        </div>
+
+        <div class="saved-analysis">
+          <h3>Saved for later analysis</h3>
+          <div id="saved-analysis-list" class="saved-analysis-list"></div>
         </div>
 
         <div class="roi-list-header">
@@ -150,17 +157,12 @@
           <div class="section-title">
             <div><span class="step">03</span><h2>Fluorescence trace</h2></div>
             <div class="trace-options">
-              <label>Background
-                <select id="background-method">
-                  <option value="local">Local ring</option>
-                  <option value="global">Global</option>
-                </select>
-              </label>
               <label>Baseline start <input id="baseline-start" type="number" step="0.001"></label>
               <label>Baseline end <input id="baseline-end" type="number" step="0.001"></label>
               <label>Stimulus start <input id="stimulus-start" type="number" step="0.001"></label>
               <button id="event-save" class="button ghost">Save event</button>
               <button id="trace-refresh" class="button ghost">Recalculate</button>
+              <button id="save-analysis-btn" class="button secondary" disabled>Save for later analysis</button>
               <button id="repair-cache-btn" class="button danger hidden">Repair cached movie</button>
             </div>
           </div>
