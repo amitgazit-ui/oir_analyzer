@@ -1,0 +1,35 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from oir_pipeline.csv_import import save_import
+from oir_pipeline.trace_preview import plot_imported_traces
+
+class TracePreviewTests(unittest.TestCase):
+    def test_preview_works_without_events_cultures_or_protocol_and_preserves_trace(self):
+        import app_pipeline
+        with tempfile.TemporaryDirectory() as directory:
+            service=SimpleNamespace(config=SimpleNamespace(instance_dir=Path(directory)))
+            data=save_import(service,b'time_s,dff\n5,-.2\n7,.4\n9,.1\n','old.csv',dict(kind='dff',time_column='time_s',value_columns=['dff']))
+            rid=f"csv:{data['id']}:0"
+            from matplotlib.axes import Axes
+            original=Axes.plot;measured=[]
+            def capture(axis,*args,**kwargs):
+                measured.append(args);return original(axis,*args,**kwargs)
+            with patch.object(Axes,'plot',capture):
+                png=plot_imported_traces(service,[rid])
+            self.assertTrue(png.startswith(b'\x89PNG'))
+            self.assertEqual(measured[0][0],[5.,7.,9.])
+            self.assertEqual(measured[0][1],[-.2,.4,.1])
+            with patch.object(app_pipeline,'service',service):
+                response=app_pipeline.app.test_client().post('/api/dashboard/trace-preview',json={'roi_ids':[rid]})
+                self.assertEqual(response.status_code,200)
+                self.assertEqual(response.mimetype,'image/png')
+
+    def test_raw_import_requires_baseline_and_empty_selection_is_explained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service=SimpleNamespace(config=SimpleNamespace(instance_dir=Path(directory)))
+            with self.assertRaisesRegex(ValueError,'Select at least one'):plot_imported_traces(service,[])
+            data=save_import(service,b'time_s,F\n0,10\n1,20\n','raw.csv',dict(kind='raw',time_column='time_s',value_columns=['F'],no_background=True))
+            with self.assertRaisesRegex(ValueError,'baseline'):plot_imported_traces(service,[f"csv:{data['id']}:0"])

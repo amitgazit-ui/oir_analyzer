@@ -37,7 +37,7 @@ class PipelineConfig:
         root_values = (
             configured_roots.split(os.pathsep)
             if configured_roots is not None
-            else (default_data_root,)
+            else (default_data_root, "/Volumes/NO NAME")
         )
         roots = tuple(
             _resolve_data_root(item)

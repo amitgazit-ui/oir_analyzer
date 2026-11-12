@@ -1,0 +1,15 @@
+Flask>=2.2
+numpy>=1.23
+scipy>=1.10
+scikit-image>=0.21
+opencv-python>=4.8,<5
+Pillow>=10
+matplotlib>=3.7
+openpyxl>=3.0
+python-pptx>=0.6.21
+zarr>=2.15,<3
+numcodecs>=0.12,<0.16
+aicsimageio>=4.14,<5
+bioformats_jar>=2020.5.27
+scyjava>=1.9
+dask[array]>=2023.0

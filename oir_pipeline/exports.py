@@ -17,8 +17,8 @@ from pptx import Presentation as PowerPointPresentation
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.dml.color import RGBColor
 from pptx.util import Inches, Pt
-from skimage import morphology
 
+from .axon_spatial import spatial_rows, spatial_slope_rows
 from .colors import (
     PRESENTATION_CLASSES,
     color_without_hash,
@@ -26,14 +26,11 @@ from .colors import (
 )
 from .geometry import (
     geometry_to_mask,
-    local_ring,
-    shifted_mask,
-    split_polyline,
 )
+from .integrity import warning_summary
 from .kinetics import KINETICS_HEADERS, kinetics_export_row
+from .kinetics import analyze_protocol_kinetics, protocol_from_payload
 from .render import overlay_png
-from .traces import default_baseline
-from .zarr_compat import zarr
 
 
 def _safe_number(value):
@@ -209,298 +206,330 @@ def _add_trace_chart(
     sheet.add_chart(chart, f"A{row_count + 4}")
 
 
-def _append_kinetics_sheet(workbook: Workbook, traces: list[tuple[dict, dict]]) -> None:
+def _append_kinetics_sheet(
+    workbook: Workbook,
+    traces: list[tuple[dict, dict]],
+    protocol_payload: dict | None = None,
+) -> None:
     sheet = workbook.create_sheet("Kinetics")
     sheet.append(KINETICS_HEADERS)
     for cell in sheet[1]:
         cell.font = Font(color="FFFFFF", bold=True)
         cell.fill = PatternFill("solid", fgColor="28527A")
     for roi, data in traces:
-        for item in data.get("kinetics") or []:
+        kinetics = data.get("kinetics") or []
+        for item in kinetics:
             sheet.append(kinetics_export_row(roi, item))
     sheet.freeze_panes = "A2"
     sheet.auto_filter.ref = sheet.dimensions
 
 
-def _geometry_center(geometry: dict) -> np.ndarray:
-    if geometry.get("center"):
-        return np.asarray(geometry["center"], dtype=float)
-    points = np.asarray(geometry.get("points", [[0, 0]]), dtype=float)
-    return points.mean(axis=0)
-
-
-def _orient_axon_from_soma(
-    points: list[list[float]], somas: list[dict]
-) -> tuple[np.ndarray, dict | None]:
-    path = np.asarray(points, dtype=float)
-    if len(path) < 2 or not somas:
-        return path, None
-    soma = min(
-        somas,
-        key=lambda item: min(
-            np.linalg.norm(path[0] - _geometry_center(item["geometry"])),
-            np.linalg.norm(path[-1] - _geometry_center(item["geometry"])),
-        ),
-    )
-    center = _geometry_center(soma["geometry"])
-    if np.linalg.norm(path[-1] - center) < np.linalg.norm(path[0] - center):
-        path = path[::-1]
-    return path, soma
-
-
-def _distance_along_path(path: np.ndarray, point: np.ndarray) -> float:
-    if len(path) < 2:
-        return 0.0
-    cumulative = 0.0
-    best_distance = float("inf")
-    best_position = 0.0
-    for start, end in zip(path[:-1], path[1:]):
-        vector = end - start
-        length = float(np.linalg.norm(vector))
-        if length <= 0:
-            continue
-        fraction = float(np.clip(np.dot(point - start, vector) / (length * length), 0, 1))
-        projection = start + fraction * vector
-        distance = float(np.linalg.norm(point - projection))
-        if distance < best_distance:
-            best_distance = distance
-            best_position = cumulative + fraction * length
-        cumulative += length
-    return best_position
-
-
-def _axon_distance_rows(
-    rois: list[dict],
-    trace_by_id: dict[str, dict],
-    pixel_size_um: float,
-    events: list[dict],
-) -> list[list]:
-    soma_rois = [
-        roi for roi in rois
-        if roi["class_name"] == "soma" and roi["status"] != "rejected"
-    ]
-    axons = {
-        roi["id"]: roi for roi in rois
-        if roi["class_name"] == "axon" and roi["status"] != "rejected"
-    }
-    children: dict[str, list[dict]] = {}
-    for roi in rois:
-        if (
-            roi["class_name"] == "axon_segment"
-            and roi["status"] != "rejected"
-            and roi.get("parent_id") in axons
-            and roi["id"] in trace_by_id
-        ):
-            children.setdefault(roi["parent_id"], []).append(roi)
-    stimulus_s = float(events[0]["start_s"]) if events else None
-    rows = []
-    for axon_id, segments in children.items():
-        axon = axons[axon_id]
-        path, soma = _orient_axon_from_soma(
-            axon["geometry"].get("points", []), soma_rois
-        )
-        measured = []
-        for segment in segments:
-            center = _geometry_center(segment["geometry"])
-            distance_um = _distance_along_path(path, center) * pixel_size_um
-            data = trace_by_id[segment["id"]]
-            times = np.asarray(data["time_s"], dtype=float)
-            raw = np.asarray(data["raw"], dtype=float)
-            corrected = np.asarray(data["corrected"], dtype=float)
-            dff = np.asarray(data["dff"], dtype=float)
-            baseline = (
-                times <= stimulus_s
-                if stimulus_s is not None
-                else np.arange(len(times)) < max(2, round(len(times) * 0.2))
-            )
-            post = times >= stimulus_s if stimulus_s is not None else ~baseline
-            peak_index = _finite_peak_index(dff, post)
-            measured.append(
-                [
-                    axon["label"],
-                    soma["label"] if soma else "",
-                    segment["label"],
-                    distance_um,
-                    _finite_mean(raw[baseline]),
-                    _finite_mean(corrected[baseline]),
-                    float(dff[peak_index]) if peak_index is not None else None,
-                    float(times[peak_index]) if peak_index is not None else None,
-                    _finite_mean(dff[post]) if post.any() else None,
-                ]
-            )
-        rows.extend(sorted(measured, key=lambda row: row[3]))
-    return rows
-
-
-def _virtual_axon_distance_rows(
-    project: dict,
-    recording: dict,
-    rois: list[dict],
-    events: list[dict],
-) -> list[list]:
-    somas = [roi for roi in rois if roi["class_name"] == "soma"]
-    axons = [roi for roi in rois if roi["class_name"] == "axon"]
-    if not axons:
-        return []
-    pixel_size_um = recording["pixel_size_um"] or 1.0
-    segment_length_px = 5.0 / max(pixel_size_um, 1e-6)
-    timestamps = np.asarray(recording["timestamps_s"], dtype=float)
-    stimulus_s = float(events[0]["start_s"]) if events else None
-    store_path = str(Path(project["project_dir"]) / "movie.zarr")
-    shape = (recording["height"], recording["width"])
-    occupied = np.zeros(shape, dtype=bool)
-    for roi in rois:
-        occupied |= geometry_to_mask(roi["geometry"], shape, pixel_size_um)
-    inner_px = max(2, int(round(0.5 / max(pixel_size_um, 1e-6))))
-    outer_px = max(inner_px + 2, int(round(2.0 / max(pixel_size_um, 1e-6))))
-    global_background = ~morphology.dilation(
-        occupied,
-        morphology.disk(max(3, int(round(2.0 / pixel_size_um)))),
-    )
-    descriptors = []
-    for axon_number, axon in enumerate(axons, 1):
-        path, soma = _orient_axon_from_soma(
-            axon["geometry"].get("points", []), somas
-        )
-        soma_label = soma["label"] if soma else "no soma"
-        axon_name = f"Axon {axon_number} ({axon['label']}, nearest {soma_label})"
-        segments = split_polyline(path.tolist(), segment_length_px)
-        cumulative_um = 0.0
-        for index, points in enumerate(segments, 1):
-            segment_path = np.asarray(points, dtype=float)
-            length_um = float(
-                np.linalg.norm(np.diff(segment_path, axis=0), axis=1).sum()
-                * pixel_size_um
-            )
-            geometry = {
-                "type": "polyline",
-                "points": points,
-                "width_um": axon["geometry"].get("width_um", 0.8),
-            }
-            mask = geometry_to_mask(geometry, shape, pixel_size_um)
-            ring = local_ring(mask, inner_px, outer_px) & ~occupied
-            descriptors.append(
-                {
-                    "axon": axon_name,
-                    "soma": soma["label"] if soma else "",
-                    "segment": f"{axon['label']} segment {index}",
-                    "distance_um": cumulative_um + length_um / 2,
-                    "mask": mask,
-                    "background": ring if ring.any() else global_background,
-                    "raw": [],
-                    "bg": [],
-                }
-            )
-            cumulative_um += length_um
-    root = zarr.open_group(store_path, mode="r")
-    movie = root["raw"]
-    shifts = recording["shifts"]
-    for frame_index in range(movie.shape[0]):
-        frame = np.asarray(movie[frame_index], dtype=np.float32)
-        inverse = (
-            tuple(-value for value in shifts[frame_index])
-            if shifts
-            else (0.0, 0.0)
-        )
-        for descriptor in descriptors:
-            mask = shifted_mask(descriptor["mask"], inverse)
-            background = shifted_mask(descriptor["background"], inverse)
-            descriptor["raw"].append(
-                _finite_mean(frame[mask]) if mask.any() else None
-            )
-            descriptor["bg"].append(
-                _finite_mean(frame[background]) if background.any() else None
-            )
-    baseline_window = default_baseline(timestamps, events)
-    baseline = (
-        timestamps < stimulus_s
-        if stimulus_s is not None
-        else np.arange(len(timestamps)) < max(2, round(len(timestamps) * 0.2))
-    )
-    if not baseline.any():
-        baseline = (timestamps >= baseline_window[0]) & (
-            timestamps <= baseline_window[1]
-        )
-    post = timestamps >= stimulus_s if stimulus_s is not None else ~baseline
-    rows = []
-    for descriptor in descriptors:
-        raw = np.asarray(descriptor["raw"], dtype=float)
-        corrected = raw - np.asarray(descriptor["bg"], dtype=float)
-        f0 = _finite_mean(corrected[baseline])
-        if f0 is None:
-            dff = np.full_like(corrected, np.nan)
-        else:
-            denominator = abs(f0) if abs(f0) > 1e-9 else 1.0
-            dff = (corrected - f0) / denominator
-        peak_index = _finite_peak_index(dff, post)
-        if peak_index is None:
-            peak_index = _finite_peak_index(dff)
-        rows.append(
-            [
-                descriptor["axon"],
-                descriptor["soma"],
-                descriptor["segment"],
-                descriptor["distance_um"],
-                _finite_mean(raw[baseline]),
-                _finite_mean(corrected[baseline]),
-                float(dff[peak_index]) if peak_index is not None else None,
-                float(timestamps[peak_index]) if peak_index is not None else None,
-                _finite_mean(dff[post]) if post.any() else None,
-            ]
-        )
-    return rows
-
-
-def _write_axon_profiles(sheet, distance_rows: list[list]) -> None:
-    grouped: dict[str, list[list]] = {}
-    for row in distance_rows:
-        grouped.setdefault(row[0], []).append(row)
-    headers = []
-    for axon_name in grouped:
-        headers.extend(
-            [f"{axon_name} distance_um", f"{axon_name} peak_dff"]
-        )
-    sheet.append(headers or ["No accepted axons"])
+def _append_axon_traces_sheet(workbook: Workbook, profile: dict | None) -> None:
+    if not profile or not profile.get("rois"):
+        return
+    sheet = workbook.create_sheet("Axon Traces")
+    rois = profile["rois"]
+    headers = ["frame", "time_s"]
+    for item in rois:
+        distance = float(item.get("distance_um", 0.0))
+        label = item.get("axon_label") or "Axon"
+        headers.append(f"{label} ROI {item['roi_number']} raw ({distance:g} µm)")
+    for item in rois:
+        distance = float(item.get("distance_um", 0.0))
+        label = item.get("axon_label") or "Axon"
+        headers.append(f"{label} ROI {item['roi_number']} dF/F ({distance:g} µm)")
+    sheet.append(headers)
     for cell in sheet[1]:
         cell.font = Font(color="FFFFFF", bold=True)
         cell.fill = PatternFill("solid", fgColor="28527A")
-    maximum = max((len(rows) for rows in grouped.values()), default=0)
-    for index in range(maximum):
-        row_values = []
-        for rows in grouped.values():
-            if index < len(rows):
-                row_values.extend([rows[index][3], rows[index][6]])
-            else:
-                row_values.extend([None, None])
-        sheet.append(row_values)
+    time = rois[0]["trace"]["time_s"] if rois else []
+    for frame, time_s in enumerate(time):
+        row = [frame, _safe_number(time_s)]
+        row.extend(
+            _safe_number(item["trace"]["raw"][frame])
+            if frame < len(item["trace"]["raw"])
+            else None
+            for item in rois
+        )
+        row.extend(
+            _safe_number(item["trace"]["dff"][frame])
+            if frame < len(item["trace"]["dff"])
+            else None
+            for item in rois
+        )
+        sheet.append(row)
     sheet.freeze_panes = "A2"
-    if not grouped:
+    sheet.auto_filter.ref = sheet.dimensions
+
+
+AXON_SPATIAL_KINETICS_HEADERS = [
+    "Segment ID",
+    "Distance_um",
+    "Cycle",
+    "Peak_dFF",
+    "Time_to_peak_s",
+    "Decay_tau_s",
+    "Decay_t_half_s",
+    "Decay_R2",
+    "Fit_status",
+    "decay_fit_usable",
+]
+
+AXON_SPATIAL_SLOPE_HEADERS = [
+    "axon_id",
+    "axon_label",
+    "cycle",
+    "metric",
+    "slope",
+    "intercept",
+    "R2",
+    "n_segments_used",
+    "regression_status",
+]
+
+
+def _safe_sheet_title(workbook: Workbook, title: str) -> str:
+    cleaned = re.sub(r"[\[\]:*?/\\]", "_", title).strip() or "Axon"
+    base = cleaned[:31]
+    candidate = base
+    suffix = 2
+    while candidate in workbook.sheetnames:
+        marker = f" {suffix}"
+        candidate = f"{base[:31 - len(marker)]}{marker}"
+        suffix += 1
+    return candidate
+
+
+def _append_axon_spatial_kinetics_sheet(
+    workbook: Workbook,
+    profile: dict | None,
+) -> None:
+    if not profile or not profile.get("rois"):
         return
-    chart = ScatterChart()
-    chart.scatterStyle = "lineMarker"
-    chart.title = "Axon activation profile"
-    chart.x_axis.title = "Distance from nearest soma along axon (um)"
-    chart.y_axis.title = "Peak dF/F after stimulation"
-    for index, (axon_name, rows) in enumerate(grouped.items()):
-        distance_column = 1 + index * 2
-        response_column = distance_column + 1
-        x_values = Reference(
-            sheet, min_col=distance_column, min_row=2, max_row=len(rows) + 1
+    rows = spatial_rows(profile)
+    grouped: dict[str, dict] = {}
+    for item in rows:
+        group = grouped.setdefault(
+            item["axon_id"],
+            {
+                "label": item.get("axon_label") or item.get("axon_id") or "Axon",
+                "rows": [],
+            },
         )
-        y_values = Reference(
-            sheet, min_col=response_column, min_row=2, max_row=len(rows) + 1
+        group["rows"].append(
+            [
+                item.get("segment_id"),
+                _safe_number(item.get("distance_um")),
+                item.get("cycle"),
+                _safe_number(item.get("peak_dff")),
+                _safe_number(item.get("time_to_peak_s")),
+                _safe_number(item.get("decay_tau_s")),
+                _safe_number(item.get("decay_t_half_s")),
+                _safe_number(item.get("decay_r2")),
+                item.get("fit_status"),
+                bool(item.get("decay_fit_usable")),
+            ]
         )
-        series = Series(y_values, x_values, title=axon_name)
-        series.marker.symbol = "circle"
-        series.marker.size = 6
-        series.graphicalProperties.line.solidFill = color_without_hash(
-            roi_color("axon", index)
+    for group in grouped.values():
+        rows = group["rows"]
+        if not rows:
+            continue
+        axon_label = group["label"]
+        rows.sort(key=lambda row: (row[2] or 0, row[1] or 0))
+        sheet = workbook.create_sheet(
+            _safe_sheet_title(workbook, f"{axon_label} Spatial Kinetics")
         )
-        series.graphicalProperties.line.width = 24000
-        chart.series.append(series)
-    chart.height = 10
-    chart.width = 18
-    sheet.add_chart(chart, f"A{maximum + 4}")
+        sheet["A1"] = axon_label
+        sheet["A1"].font = Font(bold=True, size=14)
+        sheet.append(AXON_SPATIAL_KINETICS_HEADERS)
+        for cell in sheet[2]:
+            cell.font = Font(color="FFFFFF", bold=True)
+            cell.fill = PatternFill("solid", fgColor="28527A")
+        for row in rows:
+            sheet.append(row)
+        sheet.freeze_panes = "A3"
+        sheet.auto_filter.ref = f"A2:J{sheet.max_row}"
+
+        cycle_ranges: dict[int, list[int]] = {}
+        for row_index, row in enumerate(rows, 3):
+            cycle = row[2]
+            if cycle is None:
+                continue
+            cycle_ranges.setdefault(int(cycle), []).append(row_index)
+
+        chart_specs = [
+            ("Peak ΔF/F vs Distance", "Peak ΔF/F", 4, "J2"),
+            ("Time to Peak vs Distance", "Time to peak (s)", 5, "J20"),
+            ("Decay Tau vs Distance", "Decay tau (s)", 6, "J38"),
+        ]
+        for title, y_axis_title, value_col, anchor in chart_specs:
+            chart = ScatterChart()
+            chart.title = f"{axon_label} - {title}"
+            chart.x_axis.title = "Distance along axon (µm)"
+            chart.y_axis.title = y_axis_title
+            chart.height = 11
+            chart.width = 18
+            chart.style = 13
+            for cycle, indices in sorted(cycle_ranges.items()):
+                start = min(indices)
+                end = max(indices)
+                xvalues = Reference(sheet, min_col=2, min_row=start, max_row=end)
+                values = Reference(sheet, min_col=value_col, min_row=start, max_row=end)
+                series = Series(values, xvalues, title=f"Cycle {cycle}")
+                series.graphicalProperties.line.width = 22000
+                chart.series.append(series)
+            sheet.add_chart(chart, anchor)
+
+
+def _append_axon_spatial_slopes_sheet(
+    workbook: Workbook,
+    profile: dict | None,
+) -> None:
+    rows = spatial_slope_rows(spatial_rows(profile))
+    if not rows:
+        return
+    sheet = workbook.create_sheet(_safe_sheet_title(workbook, "Axon Spatial Slopes"))
+    sheet.append(AXON_SPATIAL_SLOPE_HEADERS)
+    for cell in sheet[1]:
+        cell.font = Font(color="FFFFFF", bold=True)
+        cell.fill = PatternFill("solid", fgColor="28527A")
+    for row in rows:
+        sheet.append(
+            [
+                row["axon_id"],
+                row["axon_label"],
+                row["cycle"],
+                row["metric"],
+                _safe_number(row["slope"]),
+                _safe_number(row["intercept"]),
+                _safe_number(row["R2"]),
+                row["n_segments_used"],
+                row["regression_status"],
+            ]
+        )
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = sheet.dimensions
+
+
+def _append_aggregate_axon_sheets(
+    workbook: Workbook,
+    axon_profiles: list[tuple[dict, dict, dict]],
+) -> None:
+    if not axon_profiles:
+        return
+    metric_headers = [
+        "project_id",
+        "project_name",
+        "source_file",
+        "saved_axon_roi_id",
+        "saved_axon_label",
+        "axon_id",
+        "axon_label",
+        *AXON_SPATIAL_KINETICS_HEADERS,
+    ]
+    metric_sheet = workbook.create_sheet(
+        _safe_sheet_title(workbook, "Saved Axon Spatial Metrics")
+    )
+    _write_header(metric_sheet, metric_headers)
+    slope_sheet = workbook.create_sheet(
+        _safe_sheet_title(workbook, "Saved Axon Spatial Slopes")
+    )
+    _write_header(
+        slope_sheet,
+        ["project_id", "project_name", "source_file", *AXON_SPATIAL_SLOPE_HEADERS],
+    )
+    slope_rows = []
+    for project, roi, profile in axon_profiles:
+        source_file = Path(project["source_path"]).name
+        for row in spatial_rows(profile):
+            metric_sheet.append(
+                [
+                    project["id"],
+                    project["name"],
+                    source_file,
+                    roi["id"],
+                    roi["label"],
+                    row["axon_id"],
+                    row["axon_label"],
+                    row["segment_id"],
+                    _safe_number(row["distance_um"]),
+                    row["cycle"],
+                    _safe_number(row["peak_dff"]),
+                    _safe_number(row["time_to_peak_s"]),
+                    _safe_number(row["decay_tau_s"]),
+                    _safe_number(row["decay_t_half_s"]),
+                    _safe_number(row["decay_r2"]),
+                    row["fit_status"],
+                    bool(row["decay_fit_usable"]),
+                ]
+            )
+        for row in spatial_slope_rows(spatial_rows(profile)):
+            slope_row = [
+                project["id"],
+                project["name"],
+                source_file,
+                row["axon_id"],
+                row["axon_label"],
+                row["cycle"],
+                row["metric"],
+                _safe_number(row["slope"]),
+                _safe_number(row["intercept"]),
+                _safe_number(row["R2"]),
+                row["n_segments_used"],
+                row["regression_status"],
+            ]
+            slope_rows.append(slope_row)
+            slope_sheet.append(slope_row)
+    for sheet in (metric_sheet, slope_sheet):
+        sheet.freeze_panes = "A2"
+        sheet.auto_filter.ref = sheet.dimensions
+    summary_sheet = workbook.create_sheet(
+        _safe_sheet_title(workbook, "Saved Axon Slope Mean SEM")
+    )
+    _write_header(
+        summary_sheet,
+        ["cycle", "metric", "mean_slope", "sem_slope", "n_axons"],
+    )
+    grouped: dict[tuple[int, str], list[float]] = {}
+    for row in slope_rows:
+        cycle = row[5]
+        metric = row[6]
+        slope = _safe_number(row[7])
+        status = row[11]
+        if cycle is None or slope is None or status != "Valid":
+            continue
+        grouped.setdefault((int(cycle), str(metric)), []).append(slope)
+    for (cycle, metric), values in sorted(grouped.items()):
+        array = np.asarray(values, dtype=float)
+        summary_sheet.append(
+            [
+                cycle,
+                metric,
+                _safe_number(array.mean()),
+                _sem(array),
+                int(array.size),
+            ]
+        )
+    summary_sheet.freeze_panes = "A2"
+    summary_sheet.auto_filter.ref = summary_sheet.dimensions
+
+
+def _axon_trace_plot_traces(profile: dict) -> list[tuple[dict, dict]]:
+    traces = []
+    for item in profile.get("rois", []):
+        distance = float(item.get("distance_um", 0.0))
+        label = item.get("axon_label") or "Axon"
+        traces.append(
+            (
+                {
+                    "label": f"{label} ROI {item['roi_number']}, {distance:g} µm",
+                    "class_name": "axon",
+                    "color": item.get("color"),
+                },
+                item["trace"],
+            )
+        )
+    return traces
 
 
 def _write_trace_plot(
@@ -684,10 +713,11 @@ def _measure_presentation_traces(
     service: "PipelineService",
     project_id: str,
     included_rois: list[dict],
+    baseline: tuple[float, float] | None = None,
 ) -> list[tuple[dict, dict]]:
     traces = []
     for roi in included_rois:
-        trace = service.get_or_measure_trace(project_id, roi["id"])
+        trace = service.get_or_measure_trace(project_id, roi["id"], baseline=baseline)
         traces.append((roi, trace["data"]))
     return traces
 
@@ -714,7 +744,7 @@ def _prepare_summary_assets(
     overlay_path.write_bytes(
         overlay_png(
             str(Path(project["project_dir"]) / "movie.zarr"),
-            included_rois,
+            included_rois + [r for r in service.db.list_rois(project_id) if r["class_name"] == "background"],
             recording["pixel_size_um"] or 1.0,
         )
     )
@@ -905,10 +935,13 @@ def _write_mean_sem_graph_sheet(workbook: Workbook) -> None:
 def build_aggregate_export(
     service: "PipelineService",
     selected_roi_ids: list[str],
+    protocol_payload: dict | None = None,
+    axon_profile_payload: dict | None = None,
 ) -> Path:
     if not selected_roi_ids:
         raise ValueError("Select at least one ROI for aggregate export.")
     traces: list[tuple[dict, dict, dict]] = []
+    axon_profiles: list[tuple[dict, dict, dict]] = []
     for roi_id in selected_roi_ids:
         roi = service.db.get_roi(roi_id)
         if roi["class_name"] == "background":
@@ -919,6 +952,13 @@ def build_aggregate_export(
         try:
             service.background_roi(project["id"])
             trace = service.get_or_measure_trace(project["id"], roi_id)
+            if roi["class_name"] == "axon":
+                profile_payload = dict(axon_profile_payload or {})
+                profile_payload["axon_roi_id"] = roi_id
+                if protocol_payload is not None:
+                    profile_payload["protocol"] = protocol_payload
+                profile = service.axon_profile(project["id"], profile_payload)
+                axon_profiles.append((project, roi, profile))
         except ValueError as exc:
             raise ValueError(
                 f"{Path(project['source_path']).name}: {exc}"
@@ -984,13 +1024,20 @@ def build_aggregate_export(
         workbook,
         [(roi, data) for _project, roi, data in traces],
     )
+    _append_aggregate_axon_sheets(workbook, axon_profiles)
 
     output_path = service.config.instance_dir / "saved_roi_mean_sem.xlsx"
     workbook.save(output_path)
     return output_path
 
 
-def build_export(service: "PipelineService", project_id: str) -> Path:
+def build_export(
+    service: "PipelineService",
+    project_id: str,
+    protocol_payload: dict | None = None,
+    axon_profile_payload: dict | None = None,
+    baseline: tuple[float, float] | None = None,
+) -> Path:
     project = service.db.get_project(project_id)
     recording = service.db.get_recording(project_id)
     rois = service._ensure_roi_colors(project_id)
@@ -1021,12 +1068,12 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     overlay_path.write_bytes(
         overlay_png(
             str(project_dir / "movie.zarr"),
-            included_rois,
+            included_rois + [r for r in rois if r["class_name"] == "background"],
             recording["pixel_size_um"] or 1.0,
         )
     )
     trace_rows = []
-    traces = _measure_presentation_traces(service, project_id, included_rois)
+    traces = _measure_presentation_traces(service, project_id, included_rois, baseline=baseline)
     for roi, data in traces:
         for index, time_s in enumerate(data["time_s"]):
             trace_rows.append(
@@ -1098,6 +1145,28 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
         events,
         dff_plot_path,
     )
+    axon_profile = None
+    axon_raw_plot_path = export_dir / "Axon_Raw_Fluorescence_Traces.png"
+    axon_dff_plot_path = export_dir / "Axon_DeltaF_over_F_Traces.png"
+    if axon_profile_payload:
+        axon_profile = service.axon_profile(project_id, axon_profile_payload)
+        axon_plot_traces = _axon_trace_plot_traces(axon_profile)
+        _write_trace_plot(
+            axon_plot_traces,
+            "raw",
+            "Axon raw fluorescence traces",
+            "Raw fluorescence",
+            events,
+            axon_raw_plot_path,
+        )
+        _write_trace_plot(
+            axon_plot_traces,
+            "dff",
+            "Axon ΔF/F traces",
+            "ΔF/F",
+            events,
+            axon_dff_plot_path,
+        )
 
     traces_sheet = workbook.create_sheet("Long Traces")
     traces_sheet.append(trace_headers)
@@ -1152,39 +1221,6 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     trace_map_sheet.freeze_panes = "A2"
     trace_map_sheet.auto_filter.ref = trace_map_sheet.dimensions
 
-    distance_headers = [
-        "axon",
-        "nearest_soma",
-        "segment",
-        "distance_from_soma_um",
-        "baseline_raw",
-        "baseline_corrected",
-        "peak_dff",
-        "peak_time_s",
-        "mean_post_stim_dff",
-    ]
-    distance_rows = _virtual_axon_distance_rows(
-        project,
-        recording,
-        included_rois,
-        events,
-    )
-    distance_rows.sort(key=lambda row: (row[0], row[3]))
-    distance_sheet = workbook.create_sheet("Axon Distance")
-    _write_axon_profiles(distance_sheet, distance_rows)
-
-    detail_sheet = workbook.create_sheet("Axon Segment Details")
-    detail_sheet.append(distance_headers)
-    for cell in detail_sheet[1]:
-        cell.font = Font(color="FFFFFF", bold=True)
-        cell.fill = PatternFill("solid", fgColor="28527A")
-    for row in distance_rows:
-        detail_sheet.append(
-            [_safe_number(value) if isinstance(value, float) else value for value in row]
-        )
-    detail_sheet.freeze_panes = "A2"
-    detail_sheet.auto_filter.ref = detail_sheet.dimensions
-
     roi_sheet = workbook.create_sheet("ROIs")
     roi_sheet.append(metadata_headers)
     for cell in roi_sheet[1]:
@@ -1209,6 +1245,13 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     qc_sheet = workbook.create_sheet("QC")
     qc_sheet.append(["Metric", "Value"])
     qc_sheet.append(["Source", project["source_path"]])
+    qc_sheet.append(["Timing provenance", json.dumps({k: project['metadata'].get(k) for k in ('timing_source', 'timing_kind', 'frame_interval_s')})])
+    qc_sheet.append(["Frame indexing", "zero-based; baseline start inclusive, end exclusive; seconds"])
+    qc_sheet.append(["Recorded events", json.dumps(events)])
+    qc_sheet.append(["Signal processing", "raw - manual background; no bleaching or detrending"])
+    for roi, data in traces:
+        qc_sheet.append([roi['label'] + ' baseline', json.dumps(data.get('baseline'))])
+        qc_sheet.append([roi['label'] + ' normalization', data.get('dff_warning') or 'Available'])
     qc_sheet.append(["Frames", recording["frames"]])
     qc_sheet.append(["Pixel size (um)", recording["pixel_size_um"]])
     qc_sheet.append(["Accepted ROIs", sum(r["status"] == "accepted" for r in rois)])
@@ -1220,17 +1263,40 @@ def build_export(service: "PipelineService", project_id: str) -> Path:
     )
     qc_sheet.append(["Pending ROIs", sum(r["status"] == "pending" for r in rois)])
     qc_sheet.append(["Rejected ROIs", sum(r["status"] == "rejected" for r in rois)])
-    _append_kinetics_sheet(workbook, traces)
+    integrity = service.integrity_report(project_id, protocol_payload)
+    qc_sheet.append(["Integrity warning", "yes" if integrity.get("suspicious") else "no"])
+    qc_sheet.append(["Integrity acknowledged", "yes" if integrity.get("acknowledged") else "no"])
+    qc_sheet.append(["Expected protocol frames", integrity.get("expected_frames")])
+    qc_sheet.append(["Detected movie frames", integrity.get("detected_frames")])
+    qc_sheet.append(["Integrity warning summary", warning_summary(integrity)])
+    qc_sheet.append(
+        [
+            "Kinetics potentially invalid",
+            "yes" if integrity.get("potentially_invalid") else "no",
+        ]
+    )
+    event_sheet = workbook.create_sheet("Event measurements")
+    event_sheet.append(["roi_id", "event_number", "stimulus_start_s", "response_end_s_exclusive", "onset_latency_s", "peak_frame_index_0", "peak_time_s", "time_to_peak_s", "peak_dff", "status", "signal"])
+    for roi, data in traces:
+        for event in data.get('kinetics', []):
+            event_sheet.append([roi['id'], event.get('stimulation_number'), event.get('stimulus_start_s'), event.get('response_end_s_exclusive'), _safe_number(event.get('onset_latency_s')), event.get('peak_frame'), _safe_number(event.get('peak_time_s')), _safe_number(event.get('time_to_peak_s')), _safe_number(event.get('peak_dff')), event.get('fit_status'), 'unmodified dff; baseline mean + 3 SD onset threshold'])
+    event_sheet.freeze_panes = 'A2'
+    _append_kinetics_sheet(workbook, traces, protocol_payload)
+    _append_axon_traces_sheet(workbook, axon_profile)
+    _append_axon_spatial_kinetics_sheet(workbook, axon_profile)
+    _append_axon_spatial_slopes_sheet(workbook, axon_profile)
     workbook_path = export_dir / f"{source_stem}_fluorescence_results.xlsx"
     workbook.save(workbook_path)
 
     zip_path = project_dir / f"{source_stem}_results.zip"
-    export_paths = (
+    export_paths = [
         workbook_path,
         overlay_path,
         raw_plot_path,
         dff_plot_path,
-    )
+    ]
+    if axon_profile:
+        export_paths.extend([axon_raw_plot_path, axon_dff_plot_path])
     # XLSX and PNG files are already compressed, so storing them directly is faster.
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as archive:
         for path in export_paths:

@@ -10,17 +10,25 @@ from typing import Any, Callable
 
 import numpy as np
 from numcodecs import Blosc
+from scipy import ndimage
 
 from .config import PipelineConfig
-from .calibration import reviewed_detection_profile
 from .colors import PRESENTATION_CLASSES, is_legacy_color, roi_color
-from .db import Database
+from .db import Database, utc_now
 from .ingest import ingest_recording
 from .geometry import geometry_to_mask, scale_geometry, split_polyline
+from .integrity import movie_integrity_report, trace_integrity_report
+from .kinetics import (
+    KineticsParameters,
+    analyze_protocol_kinetics,
+    protocol_cycles,
+    protocol_from_payload,
+)
 from .processing import DetectionParameters, detect_structures, register_movie
 from .render import overlay_png, preview_png
 from .synthetic import generate_synthetic_movie
-from .traces import default_baseline, measure_trace
+from .timing import normalize_events, validate_timestamps, verified_timing
+from .traces import default_baseline, measure_trace, measure_axon_traces
 from .zarr_compat import zarr
 
 
@@ -33,6 +41,17 @@ class CacheCorruptionError(RuntimeError):
 
 class BackgroundRoiError(ValueError):
     """Raised when a project does not have exactly one usable background ROI."""
+
+
+class IntegrityAcknowledgementRequired(ValueError):
+    """Raised before time-dependent analysis when integrity warnings need acknowledgement."""
+
+    def __init__(self, report: dict[str, Any]):
+        super().__init__(
+            report.get("message")
+            or "Movie integrity warning requires acknowledgement."
+        )
+        self.report = report
 
 
 def _is_cache_corruption(exc: Exception) -> bool:
@@ -49,7 +68,7 @@ class PipelineService:
         self.db = Database(config.database_path)
         self.base_parameters = DetectionParameters()
         self.parameters = self.base_parameters
-        self.review_profile = reviewed_detection_profile(self.db)
+        self.review_profile: dict[str, Any] = {}
 
     def _ensure_roi_colors(self, project_id: str) -> list[dict[str, Any]]:
         rois = self.db.list_rois(project_id)
@@ -93,7 +112,8 @@ class PipelineService:
         if len(backgrounds) != 1:
             if not backgrounds:
                 raise BackgroundRoiError(
-                    "Draw and accept one Background ROI before calculating traces."
+                    "This saved project has no accepted, visible ROI classified as Background. "
+                    "If you already drew it, check its class, acceptance, and visibility in this project."
                 )
             raise BackgroundRoiError(
                 "Keep exactly one accepted visible Background ROI before calculating traces."
@@ -183,6 +203,8 @@ class PipelineService:
                 )
 
     def _learned_parameters(self, project_id: str | None = None) -> DetectionParameters:
+        from .calibration import reviewed_detection_profile
+
         self.review_profile = reviewed_detection_profile(
             self.db, exclude_project_id=project_id
         )
@@ -231,6 +253,8 @@ class PipelineService:
         )
 
     def calibration_manifest(self) -> dict[str, Any]:
+        if not self.review_profile:
+            self._learned_parameters()
         path = Path(__file__).with_name("calibration.json")
         payload = json.loads(path.read_text(encoding="utf-8"))
         payload["parameter_hash"] = hashlib.sha256(
@@ -257,6 +281,7 @@ class PipelineService:
                             "name": path.name,
                             "path": str(path),
                             "folder": str(path.parent),
+                            "root_name": root.name.strip(),
                             "relative_folder": str(path.parent.relative_to(root)),
                             "is_lsm_stack": "_LSM" in path.stem,
                             "size_bytes": path.stat().st_size,
@@ -274,6 +299,8 @@ class PipelineService:
         channel: int = 0,
         z_index: int = 0,
         progress: ProgressCallback | None = None,
+        frame_interval_s: float | None = None,
+        timing_source: str | None = None,
     ) -> dict[str, Any]:
         source_path = self.config.validate_source(source)
         for project in self.db.list_projects():
@@ -307,6 +334,8 @@ class PipelineService:
                 channel,
                 z_index,
                 progress,
+                frame_interval_s=frame_interval_s,
+                timing_source=timing_source,
             )
             embedded = metadata.pop("embedded_rois")
             self.db.save_recording(project_id, metadata)
@@ -327,6 +356,19 @@ class PipelineService:
         except Exception as exc:
             self.db.update_project(project_id, status="failed", error=str(exc))
             raise
+
+    def create_channel_projects(
+        self, source: str | Path, name: str | None = None, **kwargs,
+    ) -> list[dict[str, Any]]:
+        """Import up to two channels as independent, channel-labelled analyses."""
+        base_name = name or Path(source).stem
+        first = self.create_project(source, f"{base_name} · Channel 1", channel=0, **kwargs)
+        projects = [first]
+        if first["project"]["metadata"]["channels"] >= 2:
+            projects.append(self.create_project(
+                source, f"{base_name} · Channel 2", channel=1, **kwargs,
+            ))
+        return projects
 
     def create_synthetic_project(
         self, seed: int = 7, name: str = "Synthetic calibration"
@@ -372,6 +414,8 @@ class PipelineService:
             "z_index": 0,
             "pixel_size_um": 0.2,
             "timestamps_s": synthetic.timestamps_s.tolist(),
+            "timing_source": "synthetic generator",
+            "timing_kind": "synthetic",
             "embedded_roi_count": 0,
             "stimulation_regions": [],
             "bioformats_version": "synthetic",
@@ -478,6 +522,8 @@ class PipelineService:
                     os.replace(backup_path, store_path)
                 raise
 
+            if project['metadata'].get('analysis_baseline_s') is not None:
+                metadata['analysis_baseline_s'] = project['metadata']['analysis_baseline_s']
             self.db.update_shifts(project_id, shifts)
             self.db.delete_project_traces(project_id)
             self.db.update_project(
@@ -588,8 +634,25 @@ class PipelineService:
                     )
                     self.db.update_roi(segment_id, {"visible": 0})
         self.db.update_project(project_id, status="review")
+        self.suggest_background(project_id, return_payload=False)
         callback(1.0, f"Detected {len(detected)} structures")
         return self.project_payload(project_id)
+
+    def suggest_background(self, project_id, return_payload=True):
+        from .review import background_candidates
+        rois = self.db.list_rois(project_id)
+        if any(r['class_name'] == 'background' and r['status'] != 'rejected' and r['visible'] for r in rois):
+            return self.project_payload(project_id) if return_payload else None
+        project, recording = self.db.get_project(project_id), self.db.get_recording(project_id)
+        root = zarr.open_group(str(Path(project['project_dir']) / 'movie.zarr'), mode='r')
+        key = 'registered' if 'mean_registered' in root else 'raw'
+        geometries = background_candidates(np.asarray(root['mean_' + key]), np.asarray(root['std_' + key]),
+                                           rois, recording['pixel_size_um'] or 1.0)
+        for i, geometry in enumerate(geometries, 1):
+            self.db.add_roi(project_id, 'background', f'Background suggestion {i}', geometry,
+                            confidence=0.5, status='pending', source='automatic',
+                            color=self._next_roi_color(project_id, 'background'))
+        return self.project_payload(project_id) if return_payload else None
 
     def _embedded_soma_hints(
         self, project_id: str, recording: dict[str, Any]
@@ -616,12 +679,69 @@ class PipelineService:
             recording = None
         if recording is not None:
             self._promote_legacy_metadata_rois(project_id, recording)
+        integrity = (
+            self.integrity_report(project_id)
+            if recording is not None and Path(project["project_dir"], "movie.zarr").exists()
+            else None
+        )
         return {
             "project": project,
             "recording": recording,
             "events": self.db.list_events(project_id),
             "rois": self._ensure_roi_colors(project_id),
+            "integrity": integrity,
         }
+
+    def integrity_report(
+        self,
+        project_id: str,
+        protocol_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        project = self.db.get_project(project_id)
+        protocol = None
+        report = movie_integrity_report(
+            Path(project["project_dir"]) / "movie.zarr",
+            protocol,
+        )
+        acknowledgement = project.get("metadata", {}).get("integrity_acknowledgement")
+        acknowledged = bool(
+            report.get("suspicious")
+            and acknowledgement
+            and acknowledgement.get("signature") == report.get("signature")
+        )
+        report["acknowledged"] = acknowledged
+        report["acknowledged_at"] = (
+            acknowledgement.get("acknowledged_at") if acknowledged else None
+        )
+        report["potentially_invalid"] = bool(report.get("suspicious"))
+        return report
+
+    def acknowledge_integrity_warning(
+        self,
+        project_id: str,
+        protocol_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        report = self.integrity_report(project_id, protocol_payload)
+        if not report.get("suspicious"):
+            return report
+        project = self.db.get_project(project_id)
+        metadata = dict(project.get("metadata") or {})
+        metadata["integrity_acknowledgement"] = {
+            "signature": report["signature"],
+            "acknowledged_at": utc_now(),
+        }
+        self.db.update_project(project_id, metadata_json=json.dumps(metadata))
+        return self.integrity_report(project_id, protocol_payload)
+
+    def require_integrity_acknowledgement(
+        self,
+        project_id: str,
+        protocol_payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        report = self.integrity_report(project_id, protocol_payload)
+        if report.get("suspicious") and not report.get("acknowledged"):
+            raise IntegrityAcknowledgementRequired(report)
+        return report
 
     def preview(self, project_id: str) -> bytes:
         project = self.db.get_project(project_id)
@@ -651,6 +771,10 @@ class PipelineService:
             color=payload.get("color") or self._next_roi_color(project_id, class_name),
         )
         if class_name == "background":
+            if payload.get("status", "accepted") == "accepted":
+                for other in self.db.list_rois(project_id):
+                    if other["id"] != roi_id and other["class_name"] == "background" and other["status"] == "accepted":
+                        self.db.update_roi(other["id"], {"status": "pending"})
             self.db.delete_project_traces(project_id)
         return self.db.get_roi(roi_id)
 
@@ -659,6 +783,10 @@ class PipelineService:
         if "geometry" in payload:
             self._validate_roi_geometry(current["project_id"], payload["geometry"])
         class_name = payload.get("class_name", current["class_name"])
+        if class_name == "background" and payload.get("status") == "accepted":
+            for other in self.db.list_rois(current["project_id"]):
+                if other["id"] != roi_id and other["class_name"] == "background" and other["status"] == "accepted":
+                    self.db.update_roi(other["id"], {"status": "pending"})
         if class_name != current["class_name"] and "color" not in payload:
             payload = {
                 **payload,
@@ -696,6 +824,10 @@ class PipelineService:
 
     def remove_analysis_roi(self, roi_id: str) -> dict[str, Any]:
         self.db.remove_analysis_roi(roi_id)
+        return self.saved_analysis_payload()
+
+    def clear_analysis_rois(self) -> dict[str, Any]:
+        self.db.clear_analysis_rois()
         return self.saved_analysis_payload()
 
     def saved_analysis_payload(self) -> dict[str, Any]:
@@ -793,6 +925,8 @@ class PipelineService:
         return self.project_payload(project_id)
 
     def set_events(self, project_id: str, events: list[dict[str, Any]]) -> list[dict]:
+        recording = self.db.get_recording(project_id)
+        events = normalize_events(events, recording["timestamps_s"])
         self.db.replace_events(project_id, events)
         with self.db.connect() as conn:
             conn.execute(
@@ -809,7 +943,7 @@ class PipelineService:
         project_id: str,
         roi_id: str,
         baseline: tuple[float, float] | None = None,
-        background_method: str = "local",
+        background_method: str = "manual",
     ) -> dict[str, Any]:
         project = self.db.get_project(project_id)
         recording = self.db.get_recording(project_id)
@@ -822,11 +956,19 @@ class PipelineService:
         rois = self.db.list_rois(project_id, include_hidden=False)
         events = self.db.list_events(project_id)
         timestamps = np.asarray(recording["timestamps_s"], dtype=float)
-        selected_baseline = baseline or default_baseline(timestamps, events)
+        background_roi = self.background_roi(project_id)
+        saved_baseline = project.get('metadata', {}).get('analysis_baseline_s')
+        selected_baseline = baseline or (tuple(saved_baseline) if saved_baseline else default_baseline(timestamps, events))
+        validate_timestamps(timestamps, recording['frames'])
+        if not project['metadata'].get('timing_source'):
+            raise ValueError('Legacy recording timing is unverified. Enter a verified interval and its source or re-import acquisition metadata.')
+        if baseline is not None:
+            metadata = dict(project['metadata'], analysis_baseline_s=list(baseline))
+            self.db.update_project(project_id, metadata_json=json.dumps(metadata))
         background_roi = self.background_roi(project_id)
         cache_method = (
             f"manual_background:{background_roi['id']}:"
-            f"r{background_roi['revision']}:dff_v2"
+            f"r{background_roi['revision']}:dff_v6_explicit_events_half_open"
         )
         existing = self.db.get_trace(roi_id)
         if (
@@ -861,6 +1003,22 @@ class PipelineService:
                 "Click Repair cached movie to rebuild it from the original recording; "
                 "your ROIs will be preserved."
             ) from exc
+        movie_report = self.integrity_report(project_id)
+        trace_report = trace_integrity_report(
+            trace["time_s"],
+            {
+                "raw": trace["raw"],
+                "corrected": trace["corrected"],
+                "dff": trace["dff"],
+            },
+            movie_report=movie_report,
+        )
+        trace_report["acknowledged"] = movie_report.get("acknowledged", False)
+        trace_report["acknowledged_at"] = movie_report.get("acknowledged_at")
+        trace["integrity"] = trace_report
+        trace["potentially_invalid"] = bool(trace_report.get("suspicious"))
+        for item in trace.get("kinetics") or []:
+            item["potentially_invalid"] = bool(trace_report.get("suspicious"))
         self.db.replace_trace(
             roi_id,
             cache_method,
@@ -869,3 +1027,360 @@ class PipelineService:
             trace,
         )
         return self.db.get_trace(roi_id) or {"data": trace}
+
+    def axon_profile(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        project = self.db.get_project(project_id)
+        recording = self.db.get_recording(project_id)
+        pixel_size_um = recording["pixel_size_um"] or 1.0
+        spacing_um = float(
+            payload.get("spacing_um")
+            or payload.get("segment_length_um")
+            or 5.0
+        )
+        if spacing_um <= 0:
+            raise ValueError("Spacing must be greater than zero.")
+        events = self.db.list_events(project_id)
+        timestamps = np.asarray(recording["timestamps_s"], dtype=float)
+        if not project["metadata"].get("timing_source"):
+            raise ValueError("Verify recording timing and its source before analysis.")
+        baseline = self._baseline_from_payload({**dict(zip(("baseline_start_s", "baseline_end_s"), project["metadata"].get("analysis_baseline_s", []))), **payload}, timestamps, events)
+        integrity = self.require_integrity_acknowledgement(
+            project_id,
+            payload.get("protocol"),
+        )
+        background_roi = self.background_roi(project_id)
+        rois = self.db.list_rois(project_id, include_hidden=False)
+        if payload.get("axon_roi_ids"):
+            axons = [self.db.get_roi(identifier) for identifier in dict.fromkeys(payload['axon_roi_ids'])]
+        elif payload.get("axon_roi_id"):
+            selected = self.db.get_roi(payload["axon_roi_id"])
+            axons = [selected]
+        else:
+            axons = [
+                roi for roi in rois
+                if (
+                    roi["class_name"] == "axon"
+                    and roi["visible"]
+                    and roi["status"] == "accepted"
+                )
+            ]
+        axons = [
+            axon for axon in axons
+            if (
+                axon["project_id"] == project_id
+                and axon["class_name"] == "axon"
+                and axon["visible"]
+                and axon["status"] == "accepted"
+            )
+        ]
+        if not axons:
+            return {
+                "project_id": project_id,
+                "axons": [],
+                "parameters": {
+                    "spacing_um": spacing_um,
+                    "diameter_um": float(payload.get("diameter_um") or payload.get("width_um") or 1.0),
+                    "distance_zero": payload.get("distance_zero") or "start",
+                    "baseline_start_s": baseline[0],
+                    "baseline_end_s": baseline[1],
+                    "events": events,
+                },
+                "integrity": integrity,
+                "potentially_invalid": bool(integrity.get("suspicious")),
+                "rois": [],
+            }
+        circle_payloads = []
+        axon_payloads = []
+        for axon_index, axon in enumerate(axons, 1):
+            points = axon["geometry"].get("points", [])
+            if len(points) < 2:
+                continue
+            diameter_um = float(
+                payload.get("diameter_um")
+                or payload.get("width_um")
+                or axon["geometry"].get("width_um", 0.8)
+                or 0.8
+            )
+            if diameter_um <= 0:
+                raise ValueError("Circular ROI diameter must be greater than zero.")
+            path = self._oriented_axon_path(
+                np.asarray(points, dtype=float),
+                rois,
+                (recording["height"], recording["width"]),
+                pixel_size_um,
+                payload.get("distance_zero"),
+            )
+            zero_um = 0.0
+            if payload.get('distance_zero') == 'stimulus':
+                anchors = [r for r in rois if r['visible'] and r['status'] == 'accepted' and r['class_name'] == 'stim']
+                if len(anchors) != 1:
+                    raise ValueError('For stimulation distance zero, approve exactly one stimulation-area ROI, or choose an axon endpoint.')
+                mask = geometry_to_mask(anchors[0]['geometry'], (recording['height'], recording['width']), pixel_size_um)
+                yy, xx = np.nonzero(mask)
+                if not len(xx):
+                    raise ValueError('Stimulation-area ROI is outside the image.')
+                zero_um = self._distance_along_path_px(path, np.array([xx.mean(), yy.mean()])) * pixel_size_um
+            centers = self._circle_centers_along_path(path, spacing_um, pixel_size_um)
+            if len(centers) + len(circle_payloads) > int(payload.get('max_segments', 2000)):
+                raise ValueError('Too many axon segments. Increase ROI spacing or select fewer axons.')
+            radius_px = diameter_um / 2.0 / max(pixel_size_um, 1e-6)
+            axon_payload = {
+                "id": axon["id"],
+                "label": axon["label"],
+                "geometry": axon["geometry"],
+                "roi_count": len(centers),
+                "distance_zero_um_from_path_start": zero_um,
+                "oriented_points": path.tolist(),
+            }
+            axon_payloads.append(axon_payload)
+            for index, (center, distance_um) in enumerate(centers, 1):
+                geometry = {
+                    "type": "ellipse",
+                    "center": [float(center[0]), float(center[1])],
+                    "radii": [float(radius_px), float(radius_px)],
+                    "rotation": 0,
+                    "diameter_um": diameter_um,
+                }
+                circle_payloads.append(
+                    {
+                        "id": f"{axon['id']}_axon_roi_{index:03d}",
+                        "axon_id": axon["id"],
+                        "axon_label": axon["label"],
+                        "axon_number": axon_index,
+                        "roi_number": index,
+                        "label": f"{axon['label']} ROI {index}",
+                        "distance_um": float(distance_um - zero_um),
+                        "color": roi_color("axon", len(circle_payloads)),
+                        "geometry": geometry,
+                    }
+                )
+        measured = measure_axon_traces(
+            str(Path(project["project_dir"]) / "movie.zarr"),
+            [item["geometry"] for item in circle_payloads],
+            background_roi["geometry"], recording["timestamps_s"],
+            pixel_size_um, recording["shifts"], baseline, events,
+        )
+        for circle, trace in zip(circle_payloads, measured):
+            trace["integrity"] = trace_integrity_report(
+                trace["time_s"],
+                {
+                    "raw": trace["raw"],
+                    "corrected": trace["corrected"],
+                    "dff": trace["dff"],
+                },
+                protocol=None,
+                movie_report=integrity,
+            )
+            trace["integrity"]["acknowledged"] = integrity.get("acknowledged", False)
+            trace["integrity"]["acknowledged_at"] = integrity.get("acknowledged_at")
+            trace["potentially_invalid"] = bool(integrity.get("suspicious"))
+            circle["trace"] = trace
+        return {
+            "project_id": project_id,
+            "axons": axon_payloads,
+            "axon": axon_payloads[0] if axon_payloads else None,
+            "parameters": {
+                "spacing_um": spacing_um,
+                "diameter_um": float(payload.get("diameter_um") or payload.get("width_um") or 1.0),
+                "distance_zero": payload.get("distance_zero") or "start",
+                "distance_definition": "Signed path distance from stimulation-region projection" if payload.get('distance_zero') == 'stimulus' else "Path distance from selected endpoint",
+                "pixel_size_um": pixel_size_um,
+                "baseline_start_s": baseline[0],
+                "baseline_end_s": baseline[1],
+                "events": events,
+            },
+            "integrity": integrity,
+            "potentially_invalid": bool(integrity.get("suspicious")),
+            "rois": circle_payloads,
+        }
+
+    def stimulation_protocol_preview(
+        self,
+        project_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        events = self.db.list_events(project_id)
+        return {"events": events, "cycles": [], "integrity": self.integrity_report(project_id)}
+
+    def set_timing(self, project_id, payload):
+        recording = self.db.get_recording(project_id)
+        timing = verified_timing(recording['frames'], payload['frame_interval_s'], payload.get('source'))
+        events = normalize_events(self.db.list_events(project_id), timing['timestamps_s'])
+        project = self.db.get_project(project_id)
+        history = list(project['metadata'].get('timing_history', []))
+        history.append({k: project['metadata'].get(k) for k in ('timestamps_s', 'timing_source', 'timing_kind')})
+        metadata = dict(project['metadata'], **timing, timing_history=history)
+        with self.db.connect() as conn:
+            conn.execute('UPDATE recordings SET timestamps_json = ? WHERE project_id = ?', (json.dumps(timing['timestamps_s']), project_id))
+            conn.execute('DELETE FROM traces WHERE roi_id IN (SELECT id FROM rois WHERE project_id = ?)', (project_id,))
+        self.db.replace_events(project_id, events)
+        self.db.update_project(project_id, metadata_json=json.dumps(metadata))
+        return self.project_payload(project_id)
+
+    def _baseline_from_payload(
+        self,
+        payload: dict[str, Any],
+        timestamps: np.ndarray,
+        events: list[dict],
+    ) -> tuple[float, float]:
+        start = payload.get("baseline_start_s")
+        end = payload.get("baseline_end_s")
+        if start not in (None, "") and end not in (None, ""):
+            return (float(start), float(end))
+        return default_baseline(timestamps, events)
+
+    def _kinetics_parameters_from_payload(self, payload: dict[str, Any]) -> KineticsParameters:
+        decay_end = payload.get("decay_end_s")
+        response_window = payload.get("response_window_s")
+        prominence = payload.get("peak_prominence")
+        return KineticsParameters(
+            response_window_s=(
+                float(response_window) if response_window not in (None, "") else None
+            ),
+            decay_end_s=float(decay_end) if decay_end not in (None, "") else None,
+            min_r2=float(payload.get("min_r2") or 0.7),
+            peak_detection=payload.get("peak_detection") or "moving_average",
+            smoothing_frames=int(payload.get("smoothing_frames") or 3),
+            prominence=float(prominence) if prominence not in (None, "") else None,
+        )
+
+    @classmethod
+    def _truncate_path_um(
+        cls,
+        path: np.ndarray,
+        max_distance_um: float | None,
+        pixel_size_um: float,
+    ) -> np.ndarray:
+        if max_distance_um is None:
+            return path
+        max_px = max_distance_um / max(pixel_size_um, 1e-6)
+        if max_px <= 0:
+            return path[:1]
+        result = [path[0].tolist()]
+        remaining = float(max_px)
+        start = path[0]
+        for endpoint in path[1:]:
+            vector = endpoint - start
+            distance = float(np.linalg.norm(vector))
+            if distance <= 0:
+                continue
+            if distance >= remaining:
+                result.append((start + vector / distance * remaining).tolist())
+                return np.asarray(result, dtype=float)
+            result.append(endpoint.tolist())
+            remaining -= distance
+            start = endpoint
+        return np.asarray(result, dtype=float)
+
+    @staticmethod
+    def _distance_along_path_px(path: np.ndarray, point: np.ndarray) -> float:
+        if len(path) < 2:
+            return 0.0
+        cumulative = 0.0
+        best_distance = float("inf")
+        best_position = 0.0
+        for start, end in zip(path[:-1], path[1:]):
+            vector = end - start
+            length = float(np.linalg.norm(vector))
+            if length <= 0:
+                continue
+            fraction = float(
+                np.clip(np.dot(point - start, vector) / (length * length), 0, 1)
+            )
+            projection = start + fraction * vector
+            distance = float(np.linalg.norm(point - projection))
+            if distance < best_distance:
+                best_distance = distance
+                best_position = cumulative + fraction * length
+            cumulative += length
+        return best_position
+
+    @staticmethod
+    def _endpoint_anchor_distance(
+        point: np.ndarray,
+        anchor_distance_maps: list[np.ndarray],
+    ) -> float:
+        if not anchor_distance_maps:
+            return float("inf")
+        x = int(round(float(point[0])))
+        y = int(round(float(point[1])))
+        distances = []
+        for distance_map in anchor_distance_maps:
+            if 0 <= y < distance_map.shape[0] and 0 <= x < distance_map.shape[1]:
+                distances.append(float(distance_map[y, x]))
+        return min(distances, default=float("inf"))
+
+    def _oriented_axon_path(
+        self,
+        path: np.ndarray,
+        rois: list[dict[str, Any]],
+        shape: tuple[int, int],
+        pixel_size_um: float,
+        fallback_zero: str | None = None,
+    ) -> np.ndarray:
+        if len(path) < 2:
+            return path
+        if fallback_zero in {'start', 'stimulus'}:
+            return path
+        if fallback_zero == 'end':
+            return path[::-1]
+        anchor_distance_maps = []
+        for roi in rois:
+            if not (
+                roi["visible"]
+                and roi["status"] == "accepted"
+                and roi["class_name"] in {"soma", "stim"}
+            ):
+                continue
+            mask = geometry_to_mask(roi["geometry"], shape, pixel_size_um)
+            if mask.any():
+                anchor_distance_maps.append(ndimage.distance_transform_edt(~mask))
+        start_distance = self._endpoint_anchor_distance(path[0], anchor_distance_maps)
+        end_distance = self._endpoint_anchor_distance(path[-1], anchor_distance_maps)
+        if np.isfinite(start_distance) or np.isfinite(end_distance):
+            return path[::-1] if end_distance < start_distance else path
+        return path[::-1] if fallback_zero == "end" else path
+
+    @staticmethod
+    def _circle_centers_along_path(
+        path: np.ndarray,
+        spacing_um: float,
+        pixel_size_um: float,
+    ) -> list[tuple[np.ndarray, float]]:
+        if len(path) < 2 or spacing_um <= 0:
+            return []
+        segment_lengths = np.linalg.norm(np.diff(path, axis=0), axis=1)
+        total_px = float(segment_lengths.sum())
+        if total_px <= 0:
+            return []
+        total_um = total_px * pixel_size_um
+        count = int(np.floor(total_um / spacing_um)) + 1
+        distances_um = [index * spacing_um for index in range(count)]
+        centers: list[tuple[np.ndarray, float]] = []
+        cumulative_px = np.concatenate([[0.0], np.cumsum(segment_lengths)])
+        for distance_um in distances_um:
+            target_px = distance_um / max(pixel_size_um, 1e-6)
+            segment_index = int(
+                np.searchsorted(cumulative_px, target_px, side="right") - 1
+            )
+            segment_index = min(max(segment_index, 0), len(segment_lengths) - 1)
+            start = path[segment_index]
+            end = path[segment_index + 1]
+            length = float(segment_lengths[segment_index])
+            if length <= 0:
+                center = start
+            else:
+                fraction = float(
+                    np.clip(
+                        (target_px - cumulative_px[segment_index]) / length,
+                        0,
+                        1,
+                    )
+                )
+                center = start + (end - start) * fraction
+            centers.append((center.astype(float), float(distance_um)))
+        return centers

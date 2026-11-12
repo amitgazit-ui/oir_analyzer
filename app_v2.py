@@ -191,6 +191,7 @@ def compute_background_mask(mean_img, all_neuron_masks):
 # ── Fluorescence measurement ──────────────────────────────────
 
 def measure_neuron(stack, mask, bg_mask, frame_interval):
+    raise ValueError("Legacy analysis is disabled: use app_pipeline.py with verified timing, explicit baseline and recorded events.")
     if not mask.any():
         raise ValueError("A selected neuron produced an empty ROI")
     if not bg_mask.any():
@@ -212,7 +213,7 @@ def measure_neuron(stack, mask, bg_mask, frame_interval):
         finite_mean = float(np.mean(f_corr))
         f0 = finite_mean if np.isfinite(finite_mean) and abs(finite_mean) >= 1e-9 else 1.0
 
-    df_f = (f_corr - f0) / abs(f0)
+    df_f = (f_corr - f0) / f0
     if not np.all(np.isfinite(df_f)):
         raise ValueError("Could not calculate finite ΔF/F values for the selected ROI")
 

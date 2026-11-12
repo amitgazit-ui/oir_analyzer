@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 from skimage import morphology
 
 from .geometry import geometry_to_mask, local_ring, shifted_mask
 from .kinetics import analyze_kinetics
+from .timing import validate_timestamps
 from .zarr_compat import zarr
 
 
@@ -23,17 +26,11 @@ def _finite_median(values: np.ndarray) -> float:
 def default_baseline(
     timestamps_s: np.ndarray, events: list[dict]
 ) -> tuple[float, float]:
-    start = float(timestamps_s[0])
-    if events:
-        end = float(events[0]["start_s"])
-        if end > start:
-            return start, end
-    count = max(2, int(round(len(timestamps_s) * 0.2)))
-    return start, float(timestamps_s[min(count - 1, len(timestamps_s) - 1)])
+    raise ValueError("Select an explicit baseline start and exclusive end in seconds.")
 
 
 def _baseline_mask(time: np.ndarray, baseline: tuple[float, float]) -> np.ndarray:
-    return (time >= baseline[0]) & (time <= baseline[1])
+    return (time >= baseline[0]) & (time < baseline[1])
 
 
 def _peak_index(values: np.ndarray, eligible: np.ndarray) -> int | None:
@@ -52,57 +49,22 @@ def trace_metrics(
     events: list[dict] | None = None,
 ) -> dict:
     baseline_region = _baseline_mask(time, baseline)
-    if not baseline_region.any():
-        return {}
-    stimulus_s = float(events[0]["start_s"]) if events else baseline[1]
-    response_region = time >= stimulus_s
-    if not response_region.any():
-        response_region = ~baseline_region
-    peak = _peak_index(dff, response_region)
-    corrected_baseline = _finite_mean(corrected[baseline_region])
-    dff_baseline = _finite_mean(dff[baseline_region])
-    result = {
-        "baseline_corrected": corrected_baseline,
-        "baseline_dff": dff_baseline,
-        "stimulus_start_s": stimulus_s,
-        "raw_amplitude": float("nan"),
-        "dff_amplitude": float("nan"),
-        "peak_frame": None,
-        "peak_time_s": float("nan"),
-        "t_half_s": float("nan"),
-        "tau_decay_s": float("nan"),
+    f0 = _finite_mean(corrected[baseline_region])
+    rows = analyze_kinetics(time, dff, baseline, events)
+    event = rows[0] if rows else {}
+    peak = event.get('peak_frame')
+    return {
+        'baseline_corrected': f0, 'baseline_dff': _finite_mean(dff[baseline_region]),
+        'stimulus_start_s': events[0]['start_s'] if events else None,
+        'peak_frame': peak, 'peak_time_s': event.get('peak_time_s', float('nan')),
+        'raw_amplitude': float(corrected[peak] - f0) if peak is not None else float('nan'),
+        'dff_amplitude': event.get('peak_amplitude', float('nan')),
+        't_half_s': event.get('decay_t_half_s', float('nan')),
+        'tau_decay_s': event.get('tau_decay_s', float('nan')),
+        'onset_latency_s': event.get('onset_latency_s', float('nan')),
+        'time_to_peak_s': event.get('time_to_peak_s', float('nan')),
+        'status': event.get('fit_status', 'No recorded stimulation events'),
     }
-    if peak is None:
-        return result
-    result["peak_frame"] = int(peak)
-    result["peak_time_s"] = float(time[peak])
-    result["raw_amplitude"] = float(corrected[peak] - corrected_baseline)
-    result["dff_amplitude"] = float(dff[peak] - dff_baseline)
-
-    target = dff_baseline + (dff[peak] - dff_baseline) / 2.0
-    after_peak = np.arange(peak + 1, len(dff))
-    crossings = [
-        index for index in after_peak
-        if np.isfinite(dff[index]) and dff[index] <= target
-    ]
-    if crossings:
-        result["t_half_s"] = float(time[crossings[0]] - time[peak])
-
-    decay_mask = (
-        (time > time[peak])
-        & np.isfinite(dff)
-        & ((dff - dff_baseline) > 0)
-    )
-    if decay_mask.sum() >= 3 and np.isfinite(dff_baseline):
-        x = time[decay_mask] - time[peak]
-        y = np.log(dff[decay_mask] - dff_baseline)
-        try:
-            slope, _intercept = np.polyfit(x, y, 1)
-            if np.isfinite(slope) and slope < 0:
-                result["tau_decay_s"] = float(-1.0 / slope)
-        except (TypeError, ValueError, np.linalg.LinAlgError):
-            pass
-    return result
 
 
 def _mean_trace_for_geometry(
@@ -129,8 +91,10 @@ def measure_trace(
     all_geometries: list[dict],
     baseline: tuple[float, float],
     events: list[dict] | None = None,
-    background_method: str = "local",
+    background_method: str = "manual",
 ) -> dict:
+    if background_method != "manual":
+        raise ValueError("Select manual background explicitly; local/global traces are diagnostic only.")
     root = zarr.open_group(store_path, mode="r")
     movie = root["raw"]
     shape = movie.shape[1:]
@@ -176,29 +140,66 @@ def measure_trace(
     global_bg = np.asarray(global_values)
     if not np.isfinite(local_bg).all():
         local_bg = np.where(np.isfinite(local_bg), local_bg, global_bg)
-    manual_background = np.where(np.isfinite(manual_background), manual_background, 0.0)
+    manual_background = np.asarray(manual_background)
+    return _finish_trace(raw, manual_background, local_bg, global_bg, time,
+                         baseline, events, int(registered_mask.sum()))
+
+
+def _finish_trace(raw, manual_background, local_bg, global_bg, time,
+                  baseline, events, area_px):
+    time = validate_timestamps(time, len(raw))
+    raw, manual_background = np.asarray(raw, float), np.asarray(manual_background, float)
+    if not np.isfinite(baseline).all() or baseline[0] >= baseline[1]:
+        raise ValueError("Baseline requires finite start < exclusive end, in seconds.")
     corrected = raw - manual_background
     baseline_mask = _baseline_mask(time, baseline)
-    if not baseline_mask.any():
+    indices = np.flatnonzero(baseline_mask)
+    if not len(indices):
         raise ValueError("Baseline window contains no frames")
-    f0 = _finite_mean(corrected[baseline_mask])
-    if np.isfinite(f0):
-        denominator = abs(f0) if abs(f0) > 1e-9 else 1.0
-        dff = (corrected - f0) / denominator
-    else:
-        dff = np.full_like(corrected, np.nan)
-
+    f0 = float(np.mean(corrected[baseline_mask]))
+    # Conservative temporal variability proxy, NOT a calibrated measurement error.
+    bg_uncertainty = float(np.std(manual_background[baseline_mask], ddof=1)) if len(indices) > 1 else float("nan")
+    warnings = []
+    reasons = []
+    if len(indices) < 10:
+        warnings.append("Short baseline: fewer than 10 samples; inspect drift and uncertainty.")
+    if len(indices) < 2:
+        reasons.append("At least two baseline samples are needed to assess background variability.")
+    if not np.isfinite(corrected).all():
+        reasons.append("Missing/nonfinite raw or background measurements.")
+    if not np.isfinite(f0) or f0 <= 0:
+        reasons.append("F0 is nonpositive or nonfinite.")
+    elif np.isfinite(bg_uncertainty) and f0 <= 3 * bg_uncertainty:
+        reasons.append("F0 is within 3 baseline background SDs; normalization is unreliable.")
+    if np.any(corrected <= 0):
+        reasons.append("Background subtraction leaves one or more samples at or below zero.")
+    if any(np.any(baseline_mask & (time >= float(e['start_s']))) for e in (events or [])):
+        warnings.append("Baseline includes post-stimulus samples.")
+        reasons.append("Baseline includes post-stimulus samples.")
+    valid = not reasons
+    dff = (corrected - f0) / f0 if valid else np.full_like(corrected, np.nan)
     bleach = np.full_like(corrected, np.nan)
-    positive = corrected > 0
-    if positive.sum() >= 4:
-        slope, intercept = np.polyfit(
-            time[positive], np.log(corrected[positive]), 1
-        )
-        trend = np.exp(intercept + slope * time)
-        baseline_trend = _finite_median(trend[baseline_mask])
-        if np.isfinite(baseline_trend):
-            bleach = corrected / np.maximum(trend, 1e-9) * baseline_trend
     kinetics = analyze_kinetics(time, dff, baseline, events)
+    for row in kinetics:
+        row['f0'] = f0
+        if not valid:
+            row.update(fit_status='Invalid normalization', rise_fit_status='Invalid normalization', decay_fit_status='Invalid normalization')
+    for row in kinetics:
+        peak = row.get('peak_frame')
+        if peak is not None and raw[peak] <= np.mean(raw[baseline_mask]) and corrected[peak] > f0:
+            row.update(fit_status='Background-driven increase; review required',
+                       rise_fit_status='Background-driven increase; review required',
+                       decay_fit_status='Background-driven increase; review required')
+            for key in ('peak_dff', 'peak_amplitude', 'time_to_peak_s', 'tau_rise_s', 'tau_decay_s', 'rise_t_half_s', 'decay_t_half_s', 'onset_time_s', 'onset_latency_s'):
+                row[key] = float('nan')
+            row['peak_frame'] = None
+            row['peak_time_s'] = float('nan')
+            row['rise_fit'] = row['decay_fit'] = {'time_s': [], 'values': []}
+            warnings.append('Corrected increase is driven by falling background while raw does not increase; event metrics unavailable.')
+    baseline_details = {'start_s_inclusive': baseline[0], 'end_s_exclusive': baseline[1],
+                        'frame_indices_0': indices.tolist(), 'sample_count': len(indices),
+                        'actual_start_s': float(time[indices[0]]), 'actual_end_s': float(time[indices[-1]]),
+                        'f0': f0, 'warnings': warnings}
     return {
         "time_s": time.tolist(),
         "raw": raw.tolist(),
@@ -208,12 +209,64 @@ def measure_trace(
         "corrected": corrected.tolist(),
         "dff": dff.tolist(),
         "bleach_corrected": bleach.tolist(),
-        "metrics": trace_metrics(time, corrected, dff, baseline, events),
+        "metrics": trace_metrics(time, corrected, dff if not any("driven" in w for w in warnings) else np.full_like(dff, np.nan), baseline, events),
         "kinetics": kinetics,
         "f0": f0,
-        "area_px": int(registered_mask.sum()),
+        "dff_valid": valid,
+        "baseline": baseline_details,
+        "events": events or [],
+        "normalization_reasons": reasons,
+        "background_uncertainty": {"value": bg_uncertainty, "method": "baseline temporal SD (includes drift)", "multiplier": 3},
+        "signal_provenance": {"normalization": "raw minus manual background", "kinetics": "unmodified dff", "bleaching": "disabled", "detrending": "disabled"},
+        "dff_warning": "; ".join(reasons) or None,
+        "area_px": area_px,
         "background_method": "manual_roi",
         "formula": "(corrected - mean(corrected baseline)) / mean(corrected baseline)",
         "baseline_start_s": baseline[0],
         "baseline_end_s": baseline[1],
     }
+
+
+def _shifted_coordinates(coordinates, shape, shift):
+    # Match scipy order=0, mode="constant", including fractional edge clipping.
+    y, x = coordinates
+    dy, dx = shift
+    yy = y - int(np.floor(-dy + 0.5))
+    xx = x - int(np.floor(-dx + 0.5))
+    valid = ((yy >= 0) & (yy < shape[0]) & (xx >= 0) & (xx < shape[1])
+             & (yy - dy >= 0) & (yy - dy <= shape[0] - 1)
+             & (xx - dx >= 0) & (xx - dx <= shape[1] - 1))
+    return yy[valid], xx[valid]
+
+
+def measure_axon_traces(store_path, geometries, background_geometry, timestamps_s,
+                        pixel_size_um, shifts, baseline, events=None):
+    """Measure axon circles and their shared manual background in one movie pass.
+
+    Axon profiles only expose raw and manual-background-corrected dF/F; auxiliary
+    local/global background traces are not needed for this path.
+    """
+    if not geometries:
+        return []
+    root = zarr.open_group(store_path, mode="r")
+    movie = root["raw"]
+    shape = movie.shape[1:]
+    coordinates = []
+    for geometry in [background_geometry, *geometries]:
+        mask = geometry_to_mask(geometry, shape, pixel_size_um)
+        if not mask.any():
+            raise ValueError("ROI geometry produced an empty mask")
+        coordinates.append(np.nonzero(mask))
+    values = np.empty((len(coordinates), movie.shape[0]), dtype=float)
+    for index in range(movie.shape[0]):
+        frame = np.asarray(movie[index], dtype=np.float32)
+        inverse = tuple(-v for v in shifts[index]) if shifts else (0.0, 0.0)
+        for roi_index, coords in enumerate(coordinates):
+            yy, xx = _shifted_coordinates(coords, shape, inverse)
+            values[roi_index, index] = _finite_mean(frame[yy, xx])
+    manual = values[0]
+    time = np.asarray(timestamps_s, dtype=float)
+    unused = np.full_like(time, np.nan)
+    return [_finish_trace(raw, manual, unused, unused, time, baseline, events,
+                          len(coords[0]))
+            for raw, coords in zip(values[1:], coordinates[1:])]

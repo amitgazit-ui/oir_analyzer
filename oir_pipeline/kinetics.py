@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import math
 from typing import Any
 
@@ -15,33 +15,40 @@ class KineticsParameters:
     decay_end_s: float | None = None
     min_r2: float = 0.7
     peak_detection: str = "moving_average"
-    smoothing_frames: int = 3
+    smoothing_frames: int = 1
     prominence: float | None = None
+
+
+@dataclass(frozen=True)
+class StimulationProtocol:
+    cycles: int = 4
+    pre_stim_frames: int = 10
+    stim_frames: int = 1
+    post_stim_frames: int = 40
+    initial_offset_frames: int = 0
+    exclude_stim_frame_from_fitting: bool = True
+
+    @property
+    def cycle_frames(self) -> int:
+        return self.pre_stim_frames + self.post_stim_frames
+
+    @property
+    def required_frames(self) -> int:
+        return self.initial_offset_frames + self.cycles * self.cycle_frames
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 KINETICS_HEADERS = [
     "roi_id",
-    "label",
-    "class",
-    "stimulation_number",
-    "stimulus_start_s",
-    "baseline_start_s",
-    "baseline_end_s",
-    "baseline_dff",
+    "cycle",
     "peak_dff",
-    "peak_amplitude",
-    "peak_frame",
     "time_to_peak_s",
-    "rise_t_half_s",
-    "decay_t_half_s",
     "tau_rise_s",
+    "rise_t_half_s",
     "tau_decay_s",
-    "decay_yinf",
-    "fitted_amplitude",
-    "rise_r2",
-    "decay_r2",
-    "rise_fit_status",
-    "decay_fit_status",
+    "decay_t_half_s",
     "fit_status",
 ]
 
@@ -57,6 +64,13 @@ def _safe_float(value: Any) -> float | None:
         return None
     numeric = float(value)
     return numeric if math.isfinite(numeric) else None
+
+
+def _tau_t_half(tau_s: Any, status: str | None) -> float:
+    numeric = _safe_float(tau_s)
+    if status != "Valid" or numeric is None:
+        return float("nan")
+    return float(numeric * math.log(2.0))
 
 
 def _moving_average(values: np.ndarray, width: int) -> np.ndarray:
@@ -125,6 +139,7 @@ def _fit_growth(
     values: np.ndarray,
     peak_value: float,
     min_r2: float,
+    max_tau_s: float | None = None,
 ) -> dict[str, Any]:
     mask = np.isfinite(time) & np.isfinite(values)
     x = np.asarray(time[mask], dtype=float)
@@ -151,6 +166,8 @@ def _fit_growth(
         return {"status": "Fit failed"}
     if tau <= 0:
         return {"status": "Negative tau", "tau_s": tau}
+    if max_tau_s is not None and tau > max_tau_s:
+        return {"status": "Tau too large", "tau_s": float("nan")}
     fitted = _growth_model(x0, y0, amplitude, tau)
     fit_r2 = _r2(y, fitted)
     if not np.isfinite(fit_r2) or fit_r2 < min_r2:
@@ -173,6 +190,7 @@ def _fit_decay(
     values: np.ndarray,
     peak_value: float,
     min_r2: float,
+    max_tau_s: float | None = None,
 ) -> dict[str, Any]:
     mask = np.isfinite(time) & np.isfinite(values)
     x = np.asarray(time[mask], dtype=float)
@@ -200,6 +218,8 @@ def _fit_decay(
         return {"status": "Fit failed"}
     if tau <= 0:
         return {"status": "Negative tau", "tau_s": tau}
+    if max_tau_s is not None and tau > max_tau_s:
+        return {"status": "Tau too large", "tau_s": float("nan")}
     if amplitude <= 0:
         return {"status": "Invalid amplitude", "yinf": yinf, "amplitude": amplitude}
     fitted = _decay_model(x0, yinf, amplitude, tau)
@@ -222,7 +242,7 @@ def _fit_decay(
 def _events_or_default(time: np.ndarray, events: list[dict] | None, fallback_s: float) -> list[dict]:
     if events:
         return events
-    return [{"label": "Stimulus", "start_s": fallback_s, "end_s": None}]
+    return []
 
 
 def _peak_index(
@@ -250,6 +270,249 @@ def _peak_index(
     return int(indices[int(np.argmax(detection_signal))])
 
 
+def protocol_from_payload(payload: dict[str, Any] | None = None) -> StimulationProtocol:
+    data = payload or {}
+    return StimulationProtocol(
+        cycles=max(1, int(data.get("cycles") or 4)),
+        pre_stim_frames=max(1, int(data.get("pre_stim_frames") or 10)),
+        stim_frames=max(1, int(data.get("stim_frames") or 1)),
+        post_stim_frames=max(1, int(data.get("post_stim_frames") or 40)),
+        initial_offset_frames=max(0, int(data.get("initial_offset_frames") or 0)),
+        exclude_stim_frame_from_fitting=bool(
+            data.get("exclude_stim_frame_from_fitting", True)
+        ),
+    )
+
+
+def protocol_cycles(
+    frame_count: int,
+    protocol: StimulationProtocol | None = None,
+) -> list[dict[str, Any]]:
+    selected = protocol or StimulationProtocol()
+    cycles = []
+    for index in range(selected.cycles):
+        cycle_start = selected.initial_offset_frames + index * selected.cycle_frames
+        baseline_start = cycle_start
+        baseline_end = baseline_start + selected.pre_stim_frames - 1
+        post_start = baseline_end + 1
+        response_end = post_start + selected.post_stim_frames - 1
+        fit_start = post_start
+        cycle_end = response_end
+        cycles.append(
+            {
+                "cycle_number": index + 1,
+                "cycle_start_frame": cycle_start,
+                "baseline_start_frame": baseline_start,
+                "baseline_end_frame": baseline_end,
+                "stimulation_after_frame": baseline_end,
+                "stimulation_before_frame": post_start,
+                "stimulation_start_frame": post_start,
+                "stimulation_end_frame": post_start,
+                "post_start_frame": post_start,
+                "fit_start_frame": fit_start,
+                "response_end_frame": response_end,
+                "cycle_end_frame": cycle_end,
+                "required_frames": selected.required_frames,
+                "complete": (
+                    baseline_start >= 0
+                    and baseline_end < frame_count
+                    and post_start < frame_count
+                    and response_end < frame_count
+                ),
+            }
+        )
+    return cycles
+
+
+def _empty_cycle_row(cycle: dict[str, Any], time: np.ndarray) -> dict[str, Any]:
+    post_frame = cycle["post_start_frame"]
+    stimulus_s = float(time[post_frame]) if 0 <= post_frame < len(time) else float("nan")
+    row = {
+        "stimulation_number": cycle["cycle_number"],
+        "cycle_number": cycle["cycle_number"],
+        "cycle_start_frame": cycle["cycle_start_frame"],
+        "baseline_start_frame": cycle["baseline_start_frame"],
+        "baseline_end_frame": cycle["baseline_end_frame"],
+        "stimulation_start_frame": cycle["stimulation_start_frame"],
+        "stimulation_end_frame": cycle["stimulation_end_frame"],
+        "stimulation_after_frame": cycle["stimulation_after_frame"],
+        "stimulation_before_frame": cycle["stimulation_before_frame"],
+        "fit_start_frame": cycle["fit_start_frame"],
+        "response_end_frame": cycle["response_end_frame"],
+        "cycle_end_frame": cycle["cycle_end_frame"],
+        "stimulus_start_s": stimulus_s,
+        "baseline_start_s": (
+            float(time[cycle["baseline_start_frame"]])
+            if 0 <= cycle["baseline_start_frame"] < len(time)
+            else float("nan")
+        ),
+        "baseline_end_s": (
+            float(time[cycle["baseline_end_frame"]])
+            if 0 <= cycle["baseline_end_frame"] < len(time)
+            else float("nan")
+        ),
+        "baseline_corrected": float("nan"),
+        "baseline_dff": 0.0,
+        "f0": float("nan"),
+        "peak_dff": float("nan"),
+        "peak_amplitude": float("nan"),
+        "peak_frame": None,
+        "peak_time_s": float("nan"),
+        "time_to_peak_s": float("nan"),
+        "rise_t_half_s": float("nan"),
+        "decay_t_half_s": float("nan"),
+        "tau_rise_s": float("nan"),
+        "tau_decay_s": float("nan"),
+        "decay_yinf": float("nan"),
+        "fitted_amplitude": float("nan"),
+        "rise_r2": float("nan"),
+        "decay_r2": float("nan"),
+        "rise_fit_status": "Fit failed",
+        "decay_fit_status": "Fit failed",
+        "fit_status": "Fit failed",
+        "cycle_time_s": [],
+        "cycle_dff": [],
+        "rise_fit": {"time_s": [], "values": []},
+        "decay_fit": {"time_s": [], "values": []},
+    }
+    if not cycle.get("complete"):
+        row["rise_fit_status"] = "Incomplete cycle"
+        row["decay_fit_status"] = "Incomplete cycle"
+        row["fit_status"] = "Incomplete cycle"
+    return row
+
+
+def analyze_protocol_kinetics(
+    time_s: list[float] | np.ndarray,
+    corrected: list[float] | np.ndarray,
+    protocol: StimulationProtocol | None = None,
+    parameters: KineticsParameters | None = None,
+) -> list[dict[str, Any]]:
+    params = parameters or KineticsParameters()
+    if protocol is None:
+        return []
+    selected_protocol = protocol
+    time = np.asarray(time_s, dtype=float)
+    values = np.asarray(corrected, dtype=float)
+    if time.size != values.size or time.size == 0:
+        return []
+    rows = []
+    for cycle in protocol_cycles(len(time), selected_protocol):
+        row = _empty_cycle_row(cycle, time)
+        if not cycle["complete"]:
+            rows.append(row)
+            continue
+        baseline_indices = np.arange(
+            cycle["baseline_start_frame"], cycle["baseline_end_frame"] + 1
+        )
+        f0 = _finite_mean(values[baseline_indices])
+        row["baseline_corrected"] = f0
+        row["f0"] = f0
+        if not np.isfinite(f0) or f0 <= 0:
+            row["fit_status"] = "Invalid baseline"
+            row["rise_fit_status"] = "Invalid baseline"
+            row["decay_fit_status"] = "Invalid baseline"
+            rows.append(row)
+            continue
+        denominator = f0
+        cycle_indices = np.arange(
+            cycle["cycle_start_frame"], cycle["cycle_end_frame"] + 1
+        )
+        dff = (values - f0) / denominator
+        row["cycle_time_s"] = (
+            time[cycle_indices] - time[cycle["stimulation_start_frame"]]
+        ).tolist()
+        row["cycle_dff"] = dff[cycle_indices].tolist()
+
+        response_indices = np.arange(
+            cycle["post_start_frame"], cycle["response_end_frame"] + 1
+        )
+        response_mask = np.zeros_like(dff, dtype=bool)
+        response_mask[response_indices] = True
+        peak = _peak_index(time, dff, response_mask, params)
+        if peak is None:
+            row["fit_status"] = "Fit failed"
+            rows.append(row)
+            continue
+
+        peak_value = float(dff[peak])
+        peak_time = float(time[peak])
+        row.update(
+            {
+                "peak_dff": peak_value,
+                "peak_amplitude": peak_value,
+                "peak_frame": int(peak),
+                "peak_time_s": peak_time,
+                "time_to_peak_s": float(peak_time - time[cycle["stimulation_start_frame"]]),
+            }
+        )
+        fit_start = cycle["fit_start_frame"]
+        if peak <= fit_start or peak >= cycle["response_end_frame"]:
+            edge_status = "Peak at window end"
+        else:
+            edge_status = None
+        rise_fit = (
+            {"status": edge_status}
+            if edge_status
+            else _fit_growth(
+                time[fit_start: peak + 1],
+                dff[fit_start: peak + 1],
+                peak_value,
+                params.min_r2,
+                max_tau_s=float(time[cycle["response_end_frame"]] - time[fit_start]),
+            )
+        )
+        row["rise_fit_status"] = rise_fit.get("status", "Fit failed")
+        row["tau_rise_s"] = rise_fit.get("tau_s", float("nan"))
+        row["rise_r2"] = rise_fit.get("r2", float("nan"))
+        row["rise_t_half_s"] = _tau_t_half(
+            row["tau_rise_s"],
+            row["rise_fit_status"],
+        )
+        if rise_fit.get("fit_time_s"):
+            row["rise_fit"] = {
+                "time_s": rise_fit["fit_time_s"],
+                "values": rise_fit["fit_values"],
+            }
+
+        decay_indices = np.arange(peak, cycle["response_end_frame"] + 1)
+        decay_fit = (
+            {"status": edge_status}
+            if edge_status
+            else {"status": "Not enough points"}
+            if decay_indices.size < 5
+            else _fit_decay(
+                time[decay_indices],
+                dff[decay_indices],
+                peak_value,
+                params.min_r2,
+                max_tau_s=float(time[cycle["response_end_frame"]] - time[peak]),
+            )
+        )
+        row["decay_fit_status"] = decay_fit.get("status", "Fit failed")
+        row["tau_decay_s"] = decay_fit.get("tau_s", float("nan"))
+        row["decay_yinf"] = decay_fit.get("yinf", float("nan"))
+        row["fitted_amplitude"] = decay_fit.get("amplitude", float("nan"))
+        row["decay_r2"] = decay_fit.get("r2", float("nan"))
+        row["decay_t_half_s"] = _tau_t_half(
+            row["tau_decay_s"],
+            row["decay_fit_status"],
+        )
+        if decay_fit.get("fit_time_s"):
+            row["decay_fit"] = {
+                "time_s": decay_fit["fit_time_s"],
+                "values": decay_fit["fit_values"],
+            }
+        if row["rise_fit_status"] == "Valid" and row["decay_fit_status"] == "Valid":
+            row["fit_status"] = "Valid"
+        elif row["decay_fit_status"] != "Valid":
+            row["fit_status"] = row["decay_fit_status"]
+        else:
+            row["fit_status"] = row["rise_fit_status"]
+        rows.append(row)
+    return rows
+
+
 def analyze_kinetics(
     time_s: list[float] | np.ndarray,
     dff: list[float] | np.ndarray,
@@ -257,6 +520,7 @@ def analyze_kinetics(
     events: list[dict] | None = None,
     parameters: KineticsParameters | None = None,
 ) -> list[dict[str, Any]]:
+    # Compatibility path for callers that still provide a dF/F trace and events.
     params = parameters or KineticsParameters()
     time = np.asarray(time_s, dtype=float)
     values = np.asarray(dff, dtype=float)
@@ -272,28 +536,24 @@ def analyze_kinetics(
             if event_index + 1 < len(event_list)
             else None
         )
-        baseline_start = (
-            stimulus_s - baseline_duration
-            if baseline_duration > 0
-            else float(baseline[0])
-        )
-        baseline_end = stimulus_s
-        baseline_mask = (time >= baseline_start) & (time <= baseline_end)
-        if not baseline_mask.any() and event_index == 0:
-            baseline_start, baseline_end = baseline
-            baseline_mask = (time >= baseline_start) & (time <= baseline_end)
+        baseline_start, baseline_end = baseline
+        baseline_mask = (time >= baseline_start) & (time < baseline_end)
         baseline_dff = _finite_mean(values[baseline_mask])
-        response_end = (
-            stimulus_s + params.response_window_s
-            if params.response_window_s is not None
-            else float(time[-1])
-        )
+        window = event.get('response_window_s', params.response_window_s)
+        response_end = stimulus_s + float(window) if window is not None else stimulus_s
         if next_stimulus_s is not None:
             response_end = min(response_end, next_stimulus_s)
-        response_mask = (time >= stimulus_s) & (time <= response_end)
+        response_mask = (time >= stimulus_s) & (time < response_end)
+        if next_stimulus_s is not None:
+            response_mask &= time < next_stimulus_s
         peak = _peak_index(time, values, response_mask, params)
         row = {
             "stimulation_number": event_index + 1,
+            "cycle_number": event_index + 1,
+            "response_end_s_exclusive": response_end,
+            "onset_time_s": float("nan"),
+            "onset_latency_s": float("nan"),
+            "onset_definition": "first response sample > baseline mean + 3 SD",
             "stimulus_start_s": stimulus_s,
             "baseline_start_s": float(baseline_start),
             "baseline_end_s": float(baseline_end),
@@ -317,9 +577,16 @@ def analyze_kinetics(
             "rise_fit": {"time_s": [], "values": []},
             "decay_fit": {"time_s": [], "values": []},
         }
+        if window is None:
+            row["fit_status"] = "Response window required"
         if peak is None or not np.isfinite(baseline_dff):
             results.append(row)
             continue
+        baseline_sd = float(np.std(values[baseline_mask], ddof=1)) if baseline_mask.sum() > 1 else float("nan")
+        onset = np.flatnonzero(response_mask & (values > baseline_dff + 3 * baseline_sd))
+        if len(onset):
+            row['onset_time_s'] = float(time[onset[0]])
+            row['onset_latency_s'] = float(time[onset[0]] - stimulus_s)
         peak_value = float(values[peak])
         peak_time = float(time[peak])
         peak_amplitude = float(peak_value - baseline_dff)
@@ -336,11 +603,6 @@ def analyze_kinetics(
             edge_status = "Peak at window end"
         else:
             edge_status = None
-        half_rise = baseline_dff + 0.5 * peak_amplitude
-        rise_cross = _crossing_time(time, values, int(np.flatnonzero(response_mask)[0]), peak, half_rise, "up")
-        if np.isfinite(rise_cross):
-            row["rise_t_half_s"] = float(rise_cross - stimulus_s)
-
         rise_fit = (
             {"status": edge_status}
             if edge_status
@@ -349,6 +611,10 @@ def analyze_kinetics(
         row["rise_fit_status"] = rise_fit.get("status", "Fit failed")
         row["tau_rise_s"] = rise_fit.get("tau_s", float("nan"))
         row["rise_r2"] = rise_fit.get("r2", float("nan"))
+        row["rise_t_half_s"] = _tau_t_half(
+            row["tau_rise_s"],
+            row["rise_fit_status"],
+        )
         if rise_fit.get("fit_time_s"):
             row["rise_fit"] = {
                 "time_s": rise_fit["fit_time_s"],
@@ -358,14 +624,19 @@ def analyze_kinetics(
         decay_end = (
             params.decay_end_s
             if params.decay_end_s is not None
-            else float(time[-1])
+            else response_end
         )
+        decay_end = min(decay_end, response_end)
         if next_stimulus_s is not None:
             decay_end = min(decay_end, next_stimulus_s)
-        decay_mask = (time >= peak_time) & (time <= decay_end)
+        decay_mask = (time >= peak_time) & (time < decay_end)
+        if next_stimulus_s is not None:
+            decay_mask &= time < next_stimulus_s
         decay_indices = np.flatnonzero(decay_mask)
         decay_fit = (
-            {"status": "Not enough points"}
+            {"status": edge_status}
+            if edge_status
+            else {"status": "Not enough points"}
             if decay_indices.size < 5
             else _fit_decay(time[decay_indices], values[decay_indices], peak_value, params.min_r2)
         )
@@ -374,27 +645,15 @@ def analyze_kinetics(
         row["decay_yinf"] = decay_fit.get("yinf", float("nan"))
         row["fitted_amplitude"] = decay_fit.get("amplitude", float("nan"))
         row["decay_r2"] = decay_fit.get("r2", float("nan"))
+        row["decay_t_half_s"] = _tau_t_half(
+            row["tau_decay_s"],
+            row["decay_fit_status"],
+        )
         if decay_fit.get("fit_time_s"):
             row["decay_fit"] = {
                 "time_s": decay_fit["fit_time_s"],
                 "values": decay_fit["fit_values"],
             }
-        endpoint = row["decay_yinf"]
-        if not np.isfinite(endpoint) and decay_indices.size:
-            tail = values[decay_indices][-max(2, decay_indices.size // 5):]
-            endpoint = _finite_mean(tail)
-        if np.isfinite(endpoint):
-            half_decay = endpoint + 0.5 * (peak_value - endpoint)
-            decay_cross = _crossing_time(
-                time,
-                values,
-                peak,
-                int(decay_indices[-1]) if decay_indices.size else peak,
-                half_decay,
-                "down",
-            )
-            if np.isfinite(decay_cross):
-                row["decay_t_half_s"] = float(decay_cross - peak_time)
         if row["rise_fit_status"] == "Valid" and row["decay_fit_status"] == "Valid":
             row["fit_status"] = "Valid"
         elif row["decay_fit_status"] != "Valid":
@@ -408,26 +667,12 @@ def analyze_kinetics(
 def kinetics_export_row(roi: dict, item: dict[str, Any]) -> list[Any]:
     return [
         roi["id"],
-        roi["label"],
-        roi["class_name"],
-        item.get("stimulation_number"),
-        _safe_float(item.get("stimulus_start_s")),
-        _safe_float(item.get("baseline_start_s")),
-        _safe_float(item.get("baseline_end_s")),
-        _safe_float(item.get("baseline_dff")),
+        item.get("cycle_number"),
         _safe_float(item.get("peak_dff")),
-        _safe_float(item.get("peak_amplitude")),
-        item.get("peak_frame"),
         _safe_float(item.get("time_to_peak_s")),
-        _safe_float(item.get("rise_t_half_s")),
-        _safe_float(item.get("decay_t_half_s")),
         _safe_float(item.get("tau_rise_s")),
+        _safe_float(item.get("rise_t_half_s")),
         _safe_float(item.get("tau_decay_s")),
-        _safe_float(item.get("decay_yinf")),
-        _safe_float(item.get("fitted_amplitude")),
-        _safe_float(item.get("rise_r2")),
-        _safe_float(item.get("decay_r2")),
-        item.get("rise_fit_status"),
-        item.get("decay_fit_status"),
+        _safe_float(item.get("decay_t_half_s")),
         item.get("fit_status"),
     ]

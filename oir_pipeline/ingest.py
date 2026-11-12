@@ -9,6 +9,7 @@ import numpy as np
 from numcodecs import Blosc
 
 from .config import PipelineConfig
+from .timing import validate_timestamps, verified_timing
 from .zarr_compat import zarr
 
 
@@ -62,7 +63,7 @@ def _is_likely_helper_file(source: Path) -> bool:
 def _unsupported_recording_message(source: Path, exc: Exception) -> str:
     suggestions = _nearby_lsm_recordings(source)
     hint = (
-        " Choose the matching *_LSM.oir file from the same experiment folder."
+        " No companion *_LSM.oir image stack was found in this folder."
         if not suggestions
         else " Try one of the nearby image-stack files: " + ", ".join(suggestions)
     )
@@ -75,8 +76,10 @@ def _unsupported_recording_message(source: Path, exc: Exception) -> str:
         )
     return (
         f"Bio-Formats cannot open this file as an image recording: {source.name}. "
-        "Olympus sometimes saves stimulation/metadata-only OIR files beside the "
-        f"actual LSM image-stack OIR files.{hint} "
+        "This error alone does not establish that the file is metadata-only. "
+        "The recording may be incomplete, damaged, or unsupported by this reader."
+        f"{hint} Try opening it in Olympus/Fiji Bio-Formats or use another copy "
+        "of the original recording. "
         f"Original reader error: {exc}"
     )
 
@@ -192,6 +195,29 @@ def parse_stimulation_schedule(path: str | Path) -> dict[str, int] | None:
     }
 
 
+def acquisition_timing(pixels, frames, channel=0, z_index=0, frame_interval_s=None, timing_source=None):
+    by_frame = {}
+    unit_factors = {"s": 1., "ms": .001, "µs": .000001, "us": .000001, "min": 60.}
+    for plane in pixels.planes:
+        if plane.the_c == channel and plane.the_z == z_index and plane.delta_t is not None:
+            unit = getattr(plane.delta_t_unit, 'value', str(plane.delta_t_unit))
+            if unit not in unit_factors:
+                raise ValueError(f"Unsupported acquisition timestamp unit: {unit}")
+            by_frame[int(plane.the_t)] = float(plane.delta_t) * unit_factors[unit]
+    timestamps = [by_frame[i] for i in range(frames)] if set(by_frame) == set(range(frames)) else []
+    verified_source = timing_source
+    timing_source = 'OME Plane DeltaT with declared units, ordered by TheT'
+    timing_kind = 'acquisition_timestamps'
+    if not timestamps:
+        if frame_interval_s is None:
+            raise ValueError('Acquisition timestamps are incomplete. Supply verified frame interval and source; no one-second fallback is permitted.')
+        verified = verified_timing(frames, frame_interval_s, verified_source)
+        timestamps = verified['timestamps_s']
+        timing_source, timing_kind = verified['timing_source'], verified['timing_kind']
+    timestamps = validate_timestamps(timestamps, frames).tolist()
+    return timestamps, timing_source, timing_kind
+
+
 def ingest_recording(
     source: Path,
     store_path: Path,
@@ -199,6 +225,8 @@ def ingest_recording(
     channel: int = 0,
     z_index: int = 0,
     progress: ProgressCallback | None = None,
+    frame_interval_s: float | None = None,
+    timing_source: str | None = None,
 ) -> dict[str, Any]:
     configure_bioformats(config)
     from aicsimageio import AICSImage
@@ -223,7 +251,7 @@ def ingest_recording(
         else:
             raise
     dims = image.dims
-    if channel >= dims.C or z_index >= dims.Z:
+    if channel < 0 or z_index < 0 or channel >= dims.C or z_index >= dims.Z:
         raise ValueError(
             f"Requested C={channel}, Z={z_index}; recording has C={dims.C}, Z={dims.Z}"
         )
@@ -259,36 +287,16 @@ def ingest_recording(
     root.create_dataset("std_raw", data=std, compressor=compressor, overwrite=True)
 
     pixels = image.metadata.images[0].pixels
-    timestamps: list[float] = []
-    for plane in pixels.planes:
-        if plane.the_c == channel and plane.the_z == z_index:
-            # Bio-Formats exposes Olympus OIR TIMELAPSE positions as bare
-            # millisecond floats after the physical-unit wrapper is lost.
-            timestamp = _quantity_seconds(plane.delta_t, bare_values_are_ms=True)
-            if timestamp is not None:
-                timestamps.append(timestamp)
-    if len(timestamps) != frames:
-        timestamps = list(np.arange(frames, dtype=float))
+    timestamps, timing_source, timing_kind = acquisition_timing(
+        pixels, frames, channel, z_index, frame_interval_s, timing_source)
     pps = image.physical_pixel_sizes
     pixel_size = float(pps.X or pps.Y or 1.0)
     embedded = parse_embedded_rois(metadata_source)
     stimulation_regions = parse_stimulation_regions(metadata_source)
     schedule = parse_stimulation_schedule(metadata_source)
     stimulus_events = []
-    if schedule and timestamps:
-        start_index = min(schedule["start_frame"], frames - 1)
-        end_index = min(
-            start_index + max(schedule["frame_count"] - 1, 0), frames - 1
-        )
-        stimulus_events.append(
-            {
-                "label": "OIR stimulation",
-                "start_s": timestamps[start_index],
-                "end_s": timestamps[end_index],
-                "start_frame": start_index,
-                "frame_count": schedule["frame_count"],
-            }
-        )
+    # A synchronized acquisition configuration is not evidence of an external puff.
+    # Preserve it for review, but require a recorded event with known semantics.
     metadata = {
         "source_name": source.name,
         "image_source_name": image_source.name,
@@ -304,6 +312,11 @@ def ingest_recording(
         "z_index": z_index,
         "pixel_size_um": pixel_size,
         "timestamps_s": timestamps,
+        "timing_source": timing_source,
+        "timing_kind": timing_kind,
+        "frame_interval_s": frame_interval_s if timing_kind == "verified_interval" else None,
+        "frame_indexing": "zero-based",
+        "unverified_stimulation_schedule": schedule,
         "embedded_roi_count": len(embedded),
         "stimulation_regions": stimulation_regions,
         "stimulus_events": stimulus_events,

@@ -24,6 +24,17 @@ CREATE TABLE IF NOT EXISTS projects (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS experiment_profiles (
+    recording_id TEXT PRIMARY KEY,
+    profile_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS saved_comparisons (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS recordings (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -116,6 +127,8 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as conn:
             conn.executescript(SCHEMA)
+            if "details_json" not in {r["name"] for r in conn.execute("PRAGMA table_info(stimulus_events)")}:
+                conn.execute("ALTER TABLE stimulus_events ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'")
             roi_columns = {
                 row["name"] for row in conn.execute("PRAGMA table_info(rois)")
             }
@@ -146,6 +159,21 @@ class Database:
                 (project_id, name, str(source_path), str(project_dir), now, now),
             )
         return project_id
+
+    def save_project_details(self, project_id: str, name: str, notes: str) -> dict[str, Any]:
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
+            raise ValueError("Enter an experiment name of 1 to 200 characters.")
+        if not isinstance(notes, str) or len(notes) > 100000:
+            raise ValueError("Notes must be text, up to 100,000 characters.")
+        with self.connect() as conn:
+            row = conn.execute("SELECT metadata_json FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                raise ValueError("Project not found.")
+            metadata = json.loads(row['metadata_json'])
+            metadata['experiment_notes'] = notes
+            conn.execute("UPDATE projects SET name = ?, metadata_json = ?, updated_at = ? WHERE id = ?",
+                         (name.strip(), json.dumps(metadata), utc_now(), project_id))
+        return self.get_project(project_id)
 
     def update_project(self, project_id: str, **fields: Any) -> None:
         allowed = {
@@ -234,8 +262,8 @@ class Database:
                 conn.execute(
                     """
                     INSERT INTO stimulus_events
-                    (id, project_id, label, start_s, end_s)
-                    VALUES (?, ?, ?, ?, ?)
+                    (id, project_id, label, start_s, end_s, details_json)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uuid.uuid4().hex[:12],
@@ -243,6 +271,7 @@ class Database:
                         event.get("label", "Stimulus"),
                         float(event["start_s"]),
                         event.get("end_s"),
+                        json.dumps(event),
                     ),
                 )
 
@@ -252,7 +281,7 @@ class Database:
                 "SELECT * FROM stimulus_events WHERE project_id = ? ORDER BY start_s",
                 (project_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [{**json.loads(row["details_json"]), **{k: row[k] for k in row.keys() if k != "details_json"}} for row in rows if row["label"] != "OIR stimulation" or json.loads(row["details_json"]).get("source")]
 
     def add_roi(
         self,
@@ -441,6 +470,10 @@ class Database:
                 "DELETE FROM saved_analysis_rois WHERE roi_id = ?",
                 (roi_id,),
             )
+
+    def clear_analysis_rois(self) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM saved_analysis_rois")
 
     def list_saved_analysis_rois(self) -> list[dict[str, Any]]:
         with self.connect() as conn:

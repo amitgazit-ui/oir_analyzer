@@ -13,10 +13,19 @@ from openpyxl import load_workbook
 from pptx import Presentation as PowerPointPresentation
 
 from oir_pipeline.calibration import compare_vendor_trace, mask_metrics
+from oir_pipeline.axon_spatial import (
+    decay_fit_usable,
+    spatial_slope_rows,
+)
 from oir_pipeline.colors import HIGH_CONTRAST_COLORS, PRESENTATION_CLASSES
 from oir_pipeline.config import PipelineConfig, _resolve_data_root
 from oir_pipeline.db import Database
-from oir_pipeline.exports import build_aggregate_export, build_combined_presentation, build_export
+from oir_pipeline.exports import (
+    ROI_METRIC_HEADERS,
+    build_aggregate_export,
+    build_combined_presentation,
+    build_export,
+)
 from oir_pipeline.exports import _finite_mean, _finite_median, _finite_peak_index
 from oir_pipeline.geometry import (
     geometry_to_mask,
@@ -28,14 +37,27 @@ from oir_pipeline.ingest import (
     _quantity_seconds,
     _unsupported_recording_message,
 )
-from oir_pipeline.kinetics import KineticsParameters, analyze_kinetics
+from oir_pipeline.integrity import movie_integrity_report, trace_integrity_report
+from oir_pipeline.kinetics import (
+    KineticsParameters,
+    StimulationProtocol,
+    analyze_kinetics,
+    analyze_protocol_kinetics,
+    protocol_cycles,
+)
 from oir_pipeline.processing import (
     DetectionParameters,
     detect_structures,
     suppress_overlapping_axons,
 )
-from oir_pipeline.service import BackgroundRoiError, CacheCorruptionError, PipelineService
+from oir_pipeline.service import (
+    BackgroundRoiError,
+    CacheCorruptionError,
+    IntegrityAcknowledgementRequired,
+    PipelineService,
+)
 from oir_pipeline.synthetic import generate_synthetic_movie
+from oir_pipeline.traces import trace_metrics
 from oir_pipeline.zarr_compat import zarr
 
 
@@ -267,6 +289,221 @@ class CalibrationTests(unittest.TestCase):
 
 
 class KineticsTests(unittest.TestCase):
+    def test_protocol_cycles_default_frames(self):
+        protocol = StimulationProtocol()
+        cycles = protocol_cycles(200, protocol)
+        self.assertEqual(len(cycles), 4)
+        self.assertEqual(protocol.cycle_frames, 50)
+        self.assertEqual(protocol.required_frames, 200)
+        self.assertEqual(cycles[0]["baseline_start_frame"], 0)
+        self.assertEqual(cycles[0]["baseline_end_frame"], 9)
+        self.assertEqual(cycles[0]["stimulation_start_frame"], 10)
+        self.assertEqual(cycles[0]["stimulation_after_frame"], 9)
+        self.assertEqual(cycles[0]["stimulation_before_frame"], 10)
+        self.assertEqual(cycles[0]["fit_start_frame"], 10)
+        self.assertEqual(cycles[0]["response_end_frame"], 49)
+        self.assertEqual(cycles[1]["cycle_start_frame"], 50)
+        self.assertEqual(cycles[3]["baseline_start_frame"], 150)
+        self.assertEqual(cycles[3]["baseline_end_frame"], 159)
+        self.assertEqual(cycles[3]["post_start_frame"], 160)
+        self.assertEqual(cycles[3]["response_end_frame"], 199)
+        self.assertTrue(cycles[3]["complete"])
+
+    def test_protocol_kinetics_recomputes_cycle_local_dff(self):
+        protocol = StimulationProtocol(cycles=4)
+        frames = protocol.cycles * protocol.cycle_frames
+        time = np.arange(frames, dtype=float)
+        corrected = np.ones(frames) * 100
+        expected_peaks = []
+        for cycle in protocol_cycles(frames, protocol):
+            baseline = 100 + cycle["cycle_number"] * 25
+            corrected[
+                cycle["baseline_start_frame"]: cycle["baseline_end_frame"] + 1
+            ] = baseline
+            corrected[cycle["post_start_frame"]: cycle["cycle_end_frame"] + 1] = baseline
+            peak_frame = cycle["fit_start_frame"] + 4
+            corrected[peak_frame: cycle["cycle_end_frame"] + 1] += (
+                40 * np.exp(-np.arange(cycle["cycle_end_frame"] - peak_frame + 1) / 8)
+            )
+            expected_peaks.append(40 / baseline)
+
+        rows = analyze_protocol_kinetics(
+            time,
+            corrected,
+            protocol,
+            KineticsParameters(response_window_s=40, min_r2=0, smoothing_frames=1),
+        )
+
+        self.assertEqual(len(rows), 4)
+        for index, row in enumerate(rows):
+            self.assertEqual(row["cycle_number"], index + 1)
+            self.assertAlmostEqual(row["baseline_corrected"], 100 + (index + 1) * 25)
+            self.assertAlmostEqual(row["peak_dff"], expected_peaks[index], delta=0.02)
+            self.assertGreaterEqual(row["peak_frame"], row["fit_start_frame"])
+            self.assertLessEqual(row["peak_frame"], row["response_end_frame"])
+
+    def test_protocol_excludes_stimulation_frame_from_fit(self):
+        protocol = StimulationProtocol(cycles=1, exclude_stim_frame_from_fitting=True)
+        frames = protocol.cycle_frames
+        time = np.arange(frames, dtype=float)
+        corrected = np.ones(frames) * 100
+        corrected[protocol.pre_stim_frames] = 150
+
+        row = analyze_protocol_kinetics(
+            time,
+            corrected,
+            protocol,
+            KineticsParameters(response_window_s=40, min_r2=0, smoothing_frames=1),
+        )[0]
+
+        self.assertEqual(row["fit_start_frame"], 10)
+        self.assertEqual(row["peak_frame"], 10)
+
+    def test_protocol_rejects_unrealistically_large_tau(self):
+        protocol = StimulationProtocol(cycles=1)
+        frames = protocol.cycle_frames
+        time = np.arange(frames, dtype=float)
+        corrected = np.ones(frames) * 100
+        peak_frame = protocol.pre_stim_frames + 8
+        response = np.arange(peak_frame, frames)
+        corrected[peak_frame:] = 100 + np.exp(-(response - peak_frame) / 1000)
+        corrected[protocol.pre_stim_frames:peak_frame] = np.linspace(
+            100, 100.9, peak_frame - protocol.pre_stim_frames
+        )
+
+        row = analyze_protocol_kinetics(
+            time,
+            corrected,
+            protocol,
+            KineticsParameters(response_window_s=40, min_r2=0, smoothing_frames=1),
+        )[0]
+
+        self.assertEqual(row["decay_fit_status"], "Tau too large")
+        self.assertFalse(np.isfinite(row["tau_decay_s"]))
+
+    def test_protocol_t_half_values_are_derived_from_valid_tau(self):
+        protocol = StimulationProtocol(cycles=1)
+        time = np.arange(protocol.cycle_frames, dtype=float)
+        corrected = np.ones(protocol.cycle_frames) * 100
+        for frame in range(10, 20):
+            corrected[frame] = 100 + 50 * (1 - np.exp(-(frame - 10) / 3))
+        peak_frame = 19
+        for frame in range(20, protocol.cycle_frames):
+            corrected[frame] = 100 + (
+                corrected[peak_frame] - 100
+            ) * np.exp(-(frame - peak_frame) / 7)
+
+        row = analyze_protocol_kinetics(
+            time,
+            corrected,
+            protocol,
+            KineticsParameters(response_window_s=40, min_r2=0, smoothing_frames=1),
+        )[0]
+
+        self.assertEqual(row["rise_fit_status"], "Valid")
+        self.assertEqual(row["decay_fit_status"], "Valid")
+        self.assertAlmostEqual(
+            row["rise_t_half_s"],
+            row["tau_rise_s"] * np.log(2),
+            places=6,
+        )
+        self.assertAlmostEqual(
+            row["decay_t_half_s"],
+            row["tau_decay_s"] * np.log(2),
+            places=6,
+        )
+
+    def test_protocol_t_half_blank_for_unusable_fit(self):
+        protocol = StimulationProtocol(cycles=1)
+        time = np.arange(protocol.cycle_frames, dtype=float)
+        corrected = np.ones(protocol.cycle_frames) * 100
+        corrected[protocol.pre_stim_frames] = 150
+
+        row = analyze_protocol_kinetics(
+            time,
+            corrected,
+            protocol,
+            KineticsParameters(response_window_s=40, min_r2=0, smoothing_frames=1),
+        )[0]
+
+        self.assertEqual(row["fit_status"], "Peak at window end")
+        self.assertFalse(np.isfinite(row["rise_t_half_s"]))
+        self.assertFalse(np.isfinite(row["decay_t_half_s"]))
+
+    def test_trace_metrics_t_half_is_derived_from_decay_tau(self):
+        time = np.arange(20, dtype=float)
+        dff = np.zeros(20, dtype=float)
+        dff[5:] = np.exp(-(time[5:] - 5) / 4)
+        corrected = 100 + dff
+
+        metrics = trace_metrics(time, corrected, dff, (0, 3), [{"start_s": 4, "response_window_s": 16}])
+
+        self.assertTrue(np.isfinite(metrics["tau_decay_s"]))
+        self.assertAlmostEqual(
+            metrics["t_half_s"],
+            metrics["tau_decay_s"] * np.log(2),
+            places=6,
+        )
+
+    def test_spatial_slopes_report_peak_and_time_to_peak_regression_r2(self):
+        rows = [
+            {
+                "axon_id": "axon-a",
+                "axon_label": "Axon A",
+                "cycle": 1,
+                "distance_um": 0.0,
+                "peak_dff": 1.0,
+                "time_to_peak_s": 2.0,
+            },
+            {
+                "axon_id": "axon-a",
+                "axon_label": "Axon A",
+                "cycle": 1,
+                "distance_um": 10.0,
+                "peak_dff": 2.0,
+                "time_to_peak_s": 4.0,
+            },
+            {
+                "axon_id": "axon-a",
+                "axon_label": "Axon A",
+                "cycle": 1,
+                "distance_um": 20.0,
+                "peak_dff": 3.0,
+                "time_to_peak_s": 6.0,
+            },
+        ]
+
+        slopes = spatial_slope_rows(rows)
+        by_metric = {row["metric"]: row for row in slopes}
+
+        self.assertAlmostEqual(by_metric["Peak_dFF"]["slope"], 0.1)
+        self.assertAlmostEqual(by_metric["Time_to_peak_s"]["slope"], 0.2)
+        self.assertAlmostEqual(by_metric["Peak_dFF"]["R2"], 1.0)
+        self.assertEqual(set(by_metric), {"Peak_dFF", "Time_to_peak_s"})
+
+    def test_decay_fit_usable_requires_valid_status_r2_and_tau(self):
+        self.assertTrue(
+            decay_fit_usable(
+                {"decay_fit_status": "Valid", "decay_r2": 0.7, "tau_decay_s": 3.0}
+            )
+        )
+        for status in ("Low R²", "Tau too large", "Peak at window end", "Invalid amplitude"):
+            self.assertFalse(
+                decay_fit_usable(
+                    {"decay_fit_status": status, "decay_r2": 0.95, "tau_decay_s": 3.0}
+                )
+            )
+        self.assertFalse(
+            decay_fit_usable(
+                {"decay_fit_status": "Valid", "decay_r2": 0.69, "tau_decay_s": 3.0}
+            )
+        )
+        self.assertFalse(
+            decay_fit_usable(
+                {"decay_fit_status": "Valid", "decay_r2": 0.95, "tau_decay_s": np.nan}
+            )
+        )
+
     def test_nonlinear_rise_and_decay_fit_free_yinf(self):
         time = np.linspace(0, 30, 61)
         dff = np.zeros_like(time)
@@ -291,7 +528,7 @@ class KineticsTests(unittest.TestCase):
             dff,
             (0, stim),
             [{"label": "Stimulus", "start_s": stim, "end_s": None}],
-            KineticsParameters(min_r2=0.5, smoothing_frames=1),
+            KineticsParameters(response_window_s=40, min_r2=0.5, smoothing_frames=1),
         )
 
         self.assertEqual(len(rows), 1)
@@ -330,7 +567,7 @@ class KineticsTests(unittest.TestCase):
                 {"label": "Stim 1", "start_s": first, "end_s": None},
                 {"label": "Stim 2", "start_s": second, "end_s": None},
             ],
-            KineticsParameters(min_r2=0.0, smoothing_frames=1),
+            KineticsParameters(response_window_s=40, min_r2=0.0, smoothing_frames=1),
         )[0]
 
         self.assertLessEqual(max(row["decay_fit"]["time_s"]), second)
@@ -347,7 +584,7 @@ class KineticsTests(unittest.TestCase):
             noisy,
             (0, 2),
             [{"label": "Stimulus", "start_s": 2.0, "end_s": None}],
-            KineticsParameters(min_r2=0.0, smoothing_frames=3),
+            KineticsParameters(response_window_s=40, min_r2=0.0, smoothing_frames=3),
         )[0]
 
         self.assertEqual(row["peak_frame"], 5)
@@ -364,7 +601,7 @@ class KineticsTests(unittest.TestCase):
             dff,
             (0, 4),
             [{"label": "Stimulus", "start_s": 4.0, "end_s": None}],
-            KineticsParameters(min_r2=0.99, smoothing_frames=1),
+            KineticsParameters(response_window_s=40, min_r2=0.99, smoothing_frames=1),
         )[0]
 
         self.assertIn(
@@ -373,8 +610,89 @@ class KineticsTests(unittest.TestCase):
         )
 
 
+class IntegrityTests(unittest.TestCase):
+    def _write_movie(self, directory: Path, movie: np.ndarray) -> Path:
+        store_path = directory / "movie.zarr"
+        root = zarr.open_group(str(store_path), mode="w")
+        root.create_dataset("raw", data=movie.astype(np.uint16), chunks=(1, 8, 8))
+        return store_path
+
+    def test_unique_200_frame_movie_has_no_integrity_warning(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            movie = np.arange(200, dtype=np.uint16)[:, None, None] + np.arange(
+                64, dtype=np.uint16
+            ).reshape(1, 8, 8)
+            report = movie_integrity_report(
+                self._write_movie(Path(temporary), movie),
+                StimulationProtocol(),
+            )
+            self.assertFalse(report["suspicious"])
+            self.assertEqual(report["expected_frames"], 200)
+            self.assertEqual(report["detected_frames"], 200)
+            trace_report = trace_integrity_report(
+                np.arange(200, dtype=float),
+                {"raw": np.arange(100, 300, dtype=float)},
+                StimulationProtocol(),
+            )
+            self.assertFalse(trace_report["suspicious"])
+
+    def test_systematic_pairwise_duplication_warns_without_modifying_movie(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            unique = np.arange(100, dtype=np.uint16)[:, None, None] + np.arange(
+                64, dtype=np.uint16
+            ).reshape(1, 8, 8)
+            movie = np.repeat(unique, 2, axis=0)
+            report = movie_integrity_report(
+                self._write_movie(Path(temporary), movie),
+                StimulationProtocol(),
+            )
+            self.assertTrue(report["suspicious"])
+            self.assertIn(
+                "systematic_pairwise_duplication",
+                {warning["code"] for warning in report["warnings"]},
+            )
+            self.assertEqual(report["detected_frames"], 200)
+
+    def test_repeated_cycle_sized_block_warns(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            block = np.arange(50, dtype=np.uint16)[:, None, None] + np.arange(
+                64, dtype=np.uint16
+            ).reshape(1, 8, 8)
+            movie = np.concatenate(
+                [block, block.copy(), block + 1000, block + 2000],
+                axis=0,
+            )
+            report = movie_integrity_report(
+                self._write_movie(Path(temporary), movie),
+                StimulationProtocol(),
+            )
+            self.assertTrue(report["suspicious"])
+            self.assertIn(
+                "repeated_cycle_sized_block",
+                {warning["code"] for warning in report["warnings"]},
+            )
+
+    def test_protocol_frame_count_mismatch_warns_with_expected_and_detected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            movie = np.arange(250, dtype=np.uint16)[:, None, None] + np.arange(
+                64, dtype=np.uint16
+            ).reshape(1, 8, 8)
+            report = movie_integrity_report(
+                self._write_movie(Path(temporary), movie),
+                StimulationProtocol(),
+            )
+            self.assertTrue(report["suspicious"])
+            self.assertEqual(report["expected_frames"], 200)
+            self.assertEqual(report["detected_frames"], 250)
+
+
 class SyntheticServiceTests(unittest.TestCase):
     def add_background_roi(self, service: PipelineService, project_id: str) -> dict:
+        project = service.db.get_project(project_id)
+        metadata = dict(project['metadata'], analysis_baseline_s=[0, 2])
+        service.db.update_project(project_id, metadata_json=json.dumps(metadata))
+        events = service.db.list_events(project_id)
+        service.set_events(project_id, [dict(e, response_window_s=20) for e in events])
         return service.add_roi(
             project_id,
             {
@@ -388,6 +706,40 @@ class SyntheticServiceTests(unittest.TestCase):
                 },
             },
         )
+
+    def test_integrity_acknowledgement_is_required_for_axon_profile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = PipelineConfig(
+                root=root,
+                data_roots=(root,),
+                java_home=Path(
+                    "/Library/Java/JavaVirtualMachines/"
+                    "amazon-corretto-11.jdk/Contents/Home"
+                ),
+            )
+            service = PipelineService(config)
+            payload = service.create_synthetic_project(seed=21)
+            project_id = payload["project"]["id"]
+            self.add_background_roi(service, project_id)
+            axon = service.add_roi(
+                project_id,
+                {
+                    "class_name": "axon",
+                    "label": "Profile axon",
+                    "geometry": {
+                        "type": "polyline",
+                        "points": [[20, 80], [120, 80]],
+                        "width_um": 0.8,
+                    },
+                },
+            )
+
+            report = service.integrity_report(project_id)
+            self.assertFalse(report["suspicious"])
+            self.assertIsNone(report["expected_frames"])
+            profile = service.axon_profile(project_id, {"axon_roi_id": axon["id"]})
+            self.assertFalse(profile["potentially_invalid"])
 
     def test_available_files_include_folder_labels(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -550,6 +902,7 @@ class SyntheticServiceTests(unittest.TestCase):
                     "z_index": z_index,
                     "pixel_size_um": 0.2,
                     "timestamps_s": truth.timestamps_s.tolist(),
+                    "timing_source": "synthetic fixture",
                     "embedded_roi_count": 0,
                     "stimulation_regions": [],
                     "stimulus_events": [],
@@ -567,6 +920,113 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertEqual(repaired_roi["geometry"], roi["geometry"])
             trace = service.get_or_measure_trace(project_id, roi["id"])
             self.assertEqual(len(trace["data"]["raw"]), truth.movie.shape[0])
+
+    def test_axon_profile_circular_rois_are_temporary_and_spaced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = PipelineConfig(
+                root=root,
+                data_roots=(root,),
+                java_home=Path(
+                    "/Library/Java/JavaVirtualMachines/"
+                    "amazon-corretto-11.jdk/Contents/Home"
+                ),
+            )
+            service = PipelineService(config)
+            payload = service.create_synthetic_project(seed=13)
+            project_id = payload["project"]["id"]
+            self.add_background_roi(service, project_id)
+            axon = service.add_roi(
+                project_id,
+                {
+                    "class_name": "axon",
+                    "label": "Profile axon",
+                    "geometry": {
+                        "type": "polyline",
+                        "points": [[20, 80], [230, 80]],
+                        "width_um": 0.8,
+                    },
+                },
+            )
+            before_ids = {roi["id"] for roi in service.db.list_rois(project_id)}
+            service.acknowledge_integrity_warning(project_id)
+
+            profile = service.axon_profile(
+                project_id,
+                {
+                    "axon_roi_id": axon["id"],
+                    "spacing_um": 5,
+                    "diameter_um": 1.2,
+                    "baseline_start_s": 0,
+                    "baseline_end_s": 2,
+                    "protocol": {
+                        "cycles": 4,
+                        "pre_stim_frames": 10,
+                        "stim_frames": 1,
+                        "post_stim_frames": 40,
+                        "initial_offset_frames": 0,
+                        "exclude_stim_frame_from_fitting": True,
+                    },
+                },
+            )
+
+            after_ids = {roi["id"] for roi in service.db.list_rois(project_id)}
+            self.assertEqual(before_ids, after_ids)
+            self.assertEqual(len(profile["rois"]), 9)
+            self.assertEqual([item["roi_number"] for item in profile["rois"]], list(range(1, 10)))
+            self.assertEqual([item["label"] for item in profile["rois"][:3]], ["Profile axon ROI 1", "Profile axon ROI 2", "Profile axon ROI 3"])
+            self.assertEqual({item["axon_label"] for item in profile["rois"]}, {"Profile axon"})
+            self.assertEqual([round(item["distance_um"]) for item in profile["rois"]], [0, 5, 10, 15, 20, 25, 30, 35, 40])
+            self.assertTrue(all(item["geometry"]["type"] == "ellipse" for item in profile["rois"]))
+            self.assertAlmostEqual(profile["rois"][0]["geometry"]["center"][0], 20)
+            self.assertAlmostEqual(profile["rois"][1]["geometry"]["center"][0], 45)
+            self.assertIn("raw", profile["rois"][0]["trace"])
+            self.assertIn("dff", profile["rois"][0]["trace"])
+            self.assertIn("kinetics", profile["rois"][0]["trace"])
+            self.assertEqual(len(profile["rois"][0]["trace"]["kinetics"]), 1)
+
+            reversed_profile = service.axon_profile(
+                project_id,
+                {
+                    "axon_roi_id": axon["id"],
+                    "spacing_um": 5,
+                    "diameter_um": 1.2,
+                    "distance_zero": "end",
+                    "baseline_start_s": 0,
+                    "baseline_end_s": 2,
+                },
+            )
+            self.assertAlmostEqual(reversed_profile["rois"][0]["geometry"]["center"][0], 230)
+            self.assertEqual([round(item["distance_um"]) for item in reversed_profile["rois"]], [0, 5, 10, 15, 20, 25, 30, 35, 40])
+
+            service.add_roi(
+                project_id,
+                {
+                    "class_name": "soma",
+                    "label": "Soma near distal end",
+                    "geometry": {
+                        "type": "ellipse",
+                        "center": [230, 80],
+                        "radii": [8, 8],
+                        "rotation": 0,
+                    },
+                },
+            )
+            anchored_profile = service.axon_profile(
+                project_id,
+                {
+                    "axon_roi_id": axon["id"],
+                    "spacing_um": 5,
+                    "diameter_um": 1.2,
+                    "baseline_start_s": 0,
+                    "baseline_end_s": 2,
+                },
+            )
+            self.assertAlmostEqual(anchored_profile["rois"][0]["geometry"]["center"][0], 230)
+            self.assertEqual(
+                [round(item["distance_um"]) for item in anchored_profile["rois"]],
+                [0, 5, 10, 15, 20, 25, 30, 35, 40],
+            )
 
     def test_synthetic_project_trace_and_export_inputs(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -594,7 +1054,7 @@ class SyntheticServiceTests(unittest.TestCase):
             corrected = np.asarray(data["corrected"], dtype=float)
             baseline = (
                 (times >= data["baseline_start_s"])
-                & (times <= data["baseline_end_s"])
+                & (times < data["baseline_end_s"])
             )
             expected_f0 = corrected[baseline].mean()
             np.testing.assert_allclose(data["f0"], expected_f0, rtol=1e-6)
@@ -607,6 +1067,7 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertIn("dff_amplitude", data["metrics"])
             self.assertIn("t_half_s", data["metrics"])
             self.assertIn("tau_decay_s", data["metrics"])
+            self.assertEqual(len(data["kinetics"]), 1)
 
             axon = service.add_roi(
                 project_id,
@@ -616,6 +1077,18 @@ class SyntheticServiceTests(unittest.TestCase):
                     "geometry": {
                         "type": "polyline",
                         "points": [[80, 80], [130, 80], [170, 100]],
+                        "width_um": 0.8,
+                    },
+                },
+            )
+            second_axon = service.add_roi(
+                project_id,
+                {
+                    "class_name": "axon",
+                    "label": "Second axon",
+                    "geometry": {
+                        "type": "polyline",
+                        "points": [[40, 170], [90, 170], [130, 190]],
                         "width_um": 0.8,
                     },
                 },
@@ -677,6 +1150,7 @@ class SyntheticServiceTests(unittest.TestCase):
                 status="accepted",
                 source="legacy",
             )
+            service.acknowledge_integrity_warning(project_id)
             archive = build_export(service, project_id)
             self.assertEqual(archive.name, "synthetic_11_results.zip")
             with zipfile.ZipFile(archive) as bundle:
@@ -697,16 +1171,16 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertIn("Raw Traces", workbook.sheetnames)
             self.assertIn("dF_F", workbook.sheetnames)
             self.assertIn("ROI Metrics", workbook.sheetnames)
-            self.assertIn("Axon Distance", workbook.sheetnames)
-            self.assertIn("Axon Segment Details", workbook.sheetnames)
+            self.assertNotIn("Axon Distance", workbook.sheetnames)
+            self.assertNotIn("Axon Segment Details", workbook.sheetnames)
+            self.assertIn("Kinetics", workbook.sheetnames)
+            self.assertNotIn("Axon Profile", workbook.sheetnames)
+            self.assertNotIn("Axon Traces", workbook.sheetnames)
+            self.assertNotIn("Axon Profile Segments", workbook.sheetnames)
+            self.assertNotIn("Axon Profile Heatmap", workbook.sheetnames)
+            self.assertNotIn("Axon Profile Plots", workbook.sheetnames)
             self.assertEqual(len(workbook["Raw Traces"]._charts), 1)
             self.assertEqual(len(workbook["dF_F"]._charts), 1)
-            self.assertEqual(len(workbook["Axon Distance"]._charts), 1)
-            profile_headers = [
-                cell.value for cell in workbook["Axon Distance"][1]
-            ]
-            self.assertTrue(profile_headers[0].endswith("distance_um"))
-            self.assertTrue(profile_headers[1].endswith("peak_dff"))
             raw_headers = [
                 cell.value for cell in workbook["Raw Traces"][1]
             ]
@@ -744,7 +1218,6 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertTrue(
                 set(presentation_colors).issubset(set(HIGH_CONTRAST_COLORS))
             )
-            self.assertGreater(workbook["Axon Distance"].max_row, 1)
 
             metric_headers = [
                 cell.value for cell in workbook["ROI Metrics"][1]
@@ -753,6 +1226,116 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertIn("dff_amplitude", metric_headers)
             self.assertIn("t_half_s", metric_headers)
             self.assertIn("tau_decay_s", metric_headers)
+            self.assertEqual(metric_headers, ROI_METRIC_HEADERS)
+            kinetics_headers = [
+                cell.value for cell in workbook["Kinetics"][1]
+            ]
+            self.assertEqual(
+                kinetics_headers,
+                [
+                    "roi_id",
+                    "cycle",
+                    "peak_dff",
+                    "time_to_peak_s",
+                    "tau_rise_s",
+                    "rise_t_half_s",
+                    "tau_decay_s",
+                    "decay_t_half_s",
+                    "fit_status",
+                ],
+            )
+            self.assertIn("tau_rise_s", kinetics_headers)
+            self.assertGreater(workbook["Kinetics"].max_row, 1)
+
+            axon_archive = build_export(
+                service,
+                project_id,
+                None,
+                {
+                    "spacing_um": 5,
+                    "diameter_um": 1.0,
+                    "baseline_start_s": 0,
+                    "baseline_end_s": 2,
+                    "protocol": StimulationProtocol().as_dict(),
+                },
+            )
+            with zipfile.ZipFile(axon_archive) as bundle:
+                bundle_names = bundle.namelist()
+                self.assertIn("Axon_Raw_Fluorescence_Traces.png", bundle_names)
+                self.assertIn("Axon_DeltaF_over_F_Traces.png", bundle_names)
+                self.assertFalse(
+                    any(name.endswith("_Axon_Heatmap.png") for name in bundle_names)
+                )
+                workbook_path.write_bytes(
+                    bundle.read("synthetic_11_fluorescence_results.xlsx")
+                )
+            axon_workbook = load_workbook(workbook_path, read_only=False)
+            self.assertIn("Axon Traces", axon_workbook.sheetnames)
+            self.assertIn("Manual axon Spatial Kinetics", axon_workbook.sheetnames)
+            self.assertIn("Second axon Spatial Kinetics", axon_workbook.sheetnames)
+            self.assertIn("Axon Spatial Slopes", axon_workbook.sheetnames)
+            self.assertNotIn("Axon Heatmap Data", axon_workbook.sheetnames)
+            self.assertNotIn("Axon Spatial Kinetics", axon_workbook.sheetnames)
+            axon_headers = [
+                cell.value for cell in axon_workbook["Axon Traces"][1]
+            ]
+            self.assertEqual(axon_headers[:2], ["frame", "time_s"])
+            self.assertTrue(any("Manual axon ROI 1 raw (0 µm)" == header for header in axon_headers))
+            self.assertTrue(any("Manual axon ROI 1 dF/F (0 µm)" == header for header in axon_headers))
+            self.assertTrue(any("Second axon ROI 1 raw (0 µm)" == header for header in axon_headers))
+            spatial_sheet = axon_workbook["Manual axon Spatial Kinetics"]
+            spatial_headers = [cell.value for cell in spatial_sheet[2]]
+            self.assertEqual(
+                spatial_headers,
+                [
+                    "Segment ID",
+                    "Distance_um",
+                    "Cycle",
+                    "Peak_dFF",
+                    "Time_to_peak_s",
+                    "Decay_tau_s",
+                    "Decay_t_half_s",
+                    "Decay_R2",
+                    "Fit_status",
+                    "decay_fit_usable",
+                ],
+            )
+            self.assertGreater(spatial_sheet.max_row, 1)
+            self.assertEqual(len(spatial_sheet._charts), 3)
+            self.assertEqual(spatial_sheet["A1"].value, "Manual axon")
+            self.assertTrue(
+                all(
+                    str(row[0]).startswith(axon["id"])
+                    for row in spatial_sheet.iter_rows(min_row=3, values_only=True)
+                )
+            )
+            first_data_row = [cell.value for cell in spatial_sheet[3]]
+            self.assertIsNotNone(first_data_row[1])
+            self.assertEqual(first_data_row[1], 0)
+            self.assertEqual(first_data_row[2], 1)
+            slope_rows = list(axon_workbook["Axon Spatial Slopes"].values)
+            self.assertEqual(slope_rows[0], tuple([
+                "axon_id",
+                "axon_label",
+                "cycle",
+                "metric",
+                "slope",
+                "intercept",
+                "R2",
+                "n_segments_used",
+                "regression_status",
+            ]))
+            self.assertTrue(any(row[3] == "Peak_dFF" for row in slope_rows[1:]))
+            self.assertFalse(any(row[3] == "Onset_latency_s" for row in slope_rows[1:]))
+            second_spatial_sheet = axon_workbook["Second axon Spatial Kinetics"]
+            self.assertEqual(second_spatial_sheet["A1"].value, "Second axon")
+            self.assertEqual(len(second_spatial_sheet._charts), 3)
+            self.assertTrue(
+                all(
+                    str(row[0]).startswith(second_axon["id"])
+                    for row in second_spatial_sheet.iter_rows(min_row=3, values_only=True)
+                )
+            )
 
             with self.assertRaisesRegex(ValueError, "must overlap"):
                 service.add_roi(
@@ -866,13 +1449,47 @@ class SyntheticServiceTests(unittest.TestCase):
             self.assertEqual(second["roi_ids"], [roi["id"]])
             self.assertEqual(second["projects"][0]["project"]["source_name"], "synthetic_51.oir")
 
-            aggregate = build_aggregate_export(service, service.db.saved_analysis_roi_ids())
-            rows = list(load_workbook(aggregate)["Selected ROI Traces"].values)
+            axon = service.add_roi(
+                project_id,
+                {
+                    "class_name": "axon",
+                    "label": "Saved axon",
+                    "geometry": {
+                        "type": "polyline",
+                        "points": [[40, 80], [100, 80]],
+                        "width_um": 0.8,
+                    },
+                },
+            )
+            saved_with_axon = service.save_analysis_roi(axon["id"])
+            self.assertEqual(saved_with_axon["count"], 2)
+            service.acknowledge_integrity_warning(
+                project_id,
+                StimulationProtocol().as_dict(),
+            )
+
+            aggregate = build_aggregate_export(
+                service,
+                service.db.saved_analysis_roi_ids(),
+                protocol_payload=StimulationProtocol().as_dict(),
+                axon_profile_payload={
+                    "spacing_um": 20,
+                    "diameter_um": 1,
+                    "distance_zero": "start",
+                },
+            )
+            aggregate_workbook = load_workbook(aggregate)
+            self.assertIn("Saved Axon Spatial Metrics", aggregate_workbook.sheetnames)
+            self.assertIn("Saved Axon Spatial Slopes", aggregate_workbook.sheetnames)
+            self.assertIn("Saved Axon Slope Mean SEM", aggregate_workbook.sheetnames)
+            rows = list(aggregate_workbook["Selected ROI Traces"].values)
             exported_ids = {row[3] for row in rows[1:]}
-            self.assertEqual(exported_ids, {roi["id"]})
+            self.assertEqual(exported_ids, {roi["id"], axon["id"]})
 
             removed = service.remove_analysis_roi(roi["id"])
-            self.assertEqual(removed["count"], 0)
+            self.assertEqual(removed["count"], 1)
+            cleared = service.clear_analysis_rois()
+            self.assertEqual(cleared["count"], 0)
 
     def test_saved_analysis_entries_are_removed_when_roi_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

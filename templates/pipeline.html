@@ -14,12 +14,27 @@
       <p>Metadata-first soma, axon, and stimulation-area fluorescence analysis with reusable ROIs.</p>
     </div>
     <div class="header-actions">
+      <a class="button secondary" href="/dashboard">Experiment dashboard</a>
       <span id="status-pill" class="pill">Ready</span>
       <button id="mean-sem-btn" class="button secondary" disabled>Mean ± SEM <span id="saved-count">0</span></button>
       <button id="export-btn" class="button secondary" disabled title="Exports accepted, visible ROIs">Export results</button>
     </div>
   </header>
 
+  <dialog id="recording-browser" aria-labelledby="recording-browser-title">
+    <div class="recording-browser-header">
+      <h2 id="recording-browser-title">Choose a recording</h2>
+      <button id="close-recording-browser" type="button" class="button ghost">Close</button>
+    </div>
+    <nav id="recording-breadcrumbs" aria-label="Folder path"></nav>
+    <div id="recording-locations" aria-label="Recording locations"></div>
+    <div class="recording-browser-header">
+      <input id="recording-search" type="search" aria-label="Search recordings" placeholder="Search this location and its subfolders…">
+      <button id="refresh-recordings" type="button" class="button secondary">Refresh</button>
+    </div>
+    <p class="microcopy">Open a folder, then click a recording to select it. Only folders containing supported recordings are shown.</p>
+    <div id="recording-entries" aria-label="Folders and recordings"></div>
+  </dialog>
   <main>
     <section class="panel setup-panel">
       <div class="section-title">
@@ -30,25 +45,33 @@
         <button id="synthetic-btn" class="button ghost">Create synthetic test</button>
       </div>
       <div class="setup-grid">
-        <label>
-          Available OIR recording
-          <select id="file-select"><option>Loading recordings...</option></select>
-        </label>
+        <div class="recording-picker">
+          <span>Recording file</span>
+          <input id="file-select" type="hidden">
+          <button id="browse-recordings" type="button" class="button secondary" disabled>Browse folders…</button>
+          <span id="selected-recording" class="selected-recording">No recording selected</span>
+        </div>
         <label>
           Project name
           <input id="project-name" type="text" placeholder="Defaults to recording name">
         </label>
         <label>
           Channel
-          <input id="channel" type="number" value="0" min="0">
+          <select id="channel">
+            <option value="0">Channel 1</option>
+            <option value="1">Channel 2</option>
+            <option value="both">Both channels (separate analyses)</option>
+          </select>
         </label>
         <label>
           Z plane
           <input id="z-index" type="number" value="0" min="0">
         </label>
-        <button id="create-btn" class="button primary">Import recording</button>
+        <label>Fallback interval (s/frame; only if timestamps unavailable)<input id="import-interval" type="number" step="any"></label>
+        <label>Verification source<input id="import-timing-source" type="text"></label>
+        <button id="create-btn" class="button primary" disabled>Import recording</button>
       </div>
-      <p class="import-note">OIR files are read directly from their existing folder. Larger recordings can take a minute to cache and are not uploaded through the browser.</p>
+      <p class="import-note">Both channels creates an independent project for each available channel (up to two). Switch between them under Existing project to review ROIs, analyze traces, and export each channel. OIR files are read directly from disk; larger recordings can take several minutes to cache.</p>
       <div class="existing-project-row">
         <label>
           Existing project
@@ -57,6 +80,14 @@
         <button id="load-project-btn" class="button secondary">Load project</button>
       </div>
       <div id="project-summary" class="summary hidden"></div>
+      <div id="experiment-details" class="hidden">
+        <h3>Experiment name and notes</h3>
+        <label>Recording / experiment name<input id="experiment-name" maxlength="200" type="text"></label>
+        <label>Notes<textarea id="experiment-notes" rows="6" maxlength="100000" placeholder="Conditions, observations, application details, problems, or anything to remember…" style="width:100%"></textarea></label>
+        <button id="save-experiment-details" type="button" class="button secondary">Save name and notes</button>
+        <p id="experiment-details-status" role="status">Saved with this recording and available when you load it again.</p>
+      </div>
+      <div id="integrity-warning" class="integrity-warning hidden"></div>
       <div id="error-box" class="error hidden"></div>
     </section>
 
@@ -64,14 +95,15 @@
       <aside class="panel tools-panel">
         <div class="next-steps">
           <strong>After importing</strong>
-          <span>1. Start with Olympus metadata ROIs, then detect additional structures</span>
-          <span>2. Select, correct, and accept ROIs</span>
+          <span>1. Detect suggested somas, axons and background regions</span>
+          <span>2. Adjust and accept signal ROIs; approve exactly one background</span>
           <span>3. Check each selected ROI's trace below the image</span>
           <span>4. Save the ROI layout for recordings from the same location</span>
           <span>5. Export the Excel results, colored ROI overlay, and graph PNGs</span>
         </div>
         <div class="section-title">
           <div><span class="step">02</span><h2>Review</h2></div>
+          <button id="suggest-background-btn" class="button secondary">Suggest background</button>
           <button id="analyze-btn" class="button primary">Detect structures</button>
         </div>
 
@@ -122,7 +154,10 @@
         </div>
 
         <div class="saved-analysis">
-          <h3>Saved for later analysis</h3>
+          <div class="saved-analysis-heading">
+            <h3>Saved for later analysis</h3>
+            <button id="clear-analysis-btn" class="button ghost" disabled>Clear</button>
+          </div>
           <div id="saved-analysis-list" class="saved-analysis-list"></div>
         </div>
 
@@ -134,6 +169,7 @@
       </aside>
 
       <section class="viewer-column">
+        <div id="acquisition-review" class="panel" style="padding:16px;margin-bottom:16px" aria-live="polite"></div>
         <div class="panel viewer-panel">
           <div class="viewer-header">
             <div>
@@ -142,6 +178,7 @@
             </div>
             <button id="reset-view-btn" class="button ghost">Reset view</button>
           </div>
+          <label>Movie frame (zero-based; background overlay visible) <input id="movie-frame" type="range" min="0" max="0" value="0"><span id="movie-frame-label"></span></label>
           <div id="canvas-wrap">
             <canvas id="roi-canvas"></canvas>
           </div>
@@ -157,10 +194,14 @@
           <div class="section-title">
             <div><span class="step">03</span><h2>Fluorescence trace</h2></div>
             <div class="trace-options">
-              <label>Baseline start <input id="baseline-start" type="number" step="0.001"></label>
-              <label>Baseline end <input id="baseline-end" type="number" step="0.001"></label>
-              <label>Stimulus start <input id="stimulus-start" type="number" step="0.001"></label>
-              <button id="event-save" class="button ghost">Save event</button>
+              <label>Baseline start (s, inclusive) <input id="baseline-start" type="number" step="0.001"></label>
+              <label>Baseline end (s, exclusive) <input id="baseline-end" type="number" step="0.001"></label>
+              <label>Events, one per line: start_s, duration_ms, response_window_s
+                <textarea id="stimulus-start" placeholder="Leave blank if unknown"></textarea></label>
+              <label>Verified interval (s/frame) <input id="frame-interval" type="number" step="any"></label>
+              <label>Interval verification source <input id="timing-source" type="text"></label>
+              <button id="timing-save" class="button ghost">Save imaging timing</button>
+              <button id="event-save" class="button ghost">Save events</button>
               <button id="trace-refresh" class="button ghost">Recalculate</button>
               <button id="save-analysis-btn" class="button secondary" disabled>Save for later analysis</button>
               <button id="repair-cache-btn" class="button danger hidden">Repair cached movie</button>
@@ -168,6 +209,24 @@
           </div>
           <canvas id="trace-canvas" height="220"></canvas>
           <div id="trace-stats" class="trace-stats">Select an ROI to calculate its trace.</div>
+        </div>
+
+        <div class="panel axon-profile-panel">
+          <div class="section-title">
+            <div><span class="step">04</span><h2>Axon Traces</h2></div>
+            <button id="axon-profile-run" class="button secondary" disabled>Run axon traces</button>
+          </div>
+          <div class="axon-profile-options">
+            <label>ROI spacing µm <input id="axon-roi-spacing" type="number" value="5" min="0.1" step="0.1"></label>
+            <label>Circle diameter µm <input id="axon-roi-diameter" type="number" value="1" min="0.1" step="0.1"></label>
+            <label>Distance zero <select id="axon-distance-zero"><option value="start">Line start</option><option value="end">Line end</option></select></label>
+          </div>
+          <div id="protocol-preview" class="protocol-preview hidden"></div>
+          <div id="axon-profile-summary" class="trace-stats">Select an accepted axon line to generate temporary circular ROI traces.</div>
+          <div class="axon-profile-grid">
+            <canvas id="axon-raw-canvas" height="260"></canvas>
+            <canvas id="axon-dff-canvas" height="260"></canvas>
+          </div>
         </div>
       </section>
     </section>

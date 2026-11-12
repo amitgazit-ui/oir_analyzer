@@ -155,6 +155,7 @@ def detect_rois(stack: np.ndarray):
 
 def measure_fluorescence(stack: np.ndarray, cell_mask: np.ndarray,
                          bg_mask: np.ndarray, frame_interval: float = 1.0):
+    raise ValueError("Legacy analysis is disabled: use app_pipeline.py with verified timing, explicit baseline and recorded events.")
     """
     Measure mean fluorescence per frame for cell and background ROIs,
     compute background-subtracted F and ΔF/F₀.
@@ -176,7 +177,7 @@ def measure_fluorescence(stack: np.ndarray, cell_mask: np.ndarray,
     if f0 == 0:
         f0 = f_corr.mean() or 1.0
 
-    df_over_f = (f_corr - f0) / abs(f0)
+    df_over_f = (f_corr - f0) / f0
 
     return {
         "time": time,

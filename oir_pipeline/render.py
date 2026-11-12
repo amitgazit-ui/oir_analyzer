@@ -91,3 +91,18 @@ def overlay_png(
 
 def png_data_url(payload: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+
+
+def frame_png(store_path: str, frame_index: int, shifts=None) -> bytes:
+    """Display a movie frame in the same registered coordinates as ROI overlays."""
+    from scipy.ndimage import shift
+    root = zarr.open_group(store_path, mode='r')
+    if not 0 <= frame_index < root['raw'].shape[0]:
+        raise ValueError('Frame index is outside the movie (zero-based).')
+    frame = np.asarray(root['raw'][frame_index], dtype=float)
+    if shifts:
+        frame = shift(frame, shifts[frame_index], order=1, mode='constant', cval=0)
+    image = (normalize_image(frame) * 255).astype(np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(image).save(buffer, format='PNG')
+    return buffer.getvalue()
