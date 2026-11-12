@@ -31,13 +31,15 @@ def make_movie(frames=45, channels=2, height=24, width=20):
 class Counter:
     opens = 0
     biofile_opens = 0
+    memoize = []
 
 
 def fake_modules(movie, biofile_fails=False):
     frames, channels, z_planes, _height, _width = movie.shape
 
     class FakeBioFile:
-        def __init__(self, path, series=0, meta=True):
+        def __init__(self, path, series=0, meta=True, memoize=0):
+            Counter.memoize.append(memoize)
             if biofile_fails:
                 raise RuntimeError("no handle")
             Counter.biofile_opens += 1
@@ -62,7 +64,8 @@ def fake_modules(movie, biofile_fails=False):
     class FakeImage:
         current_scene_index = 0
 
-        def __init__(self, path, reader=None):
+        def __init__(self, path, reader=None, memoize=0):
+            Counter.memoize.append(memoize)
             self.dims = SimpleNamespace(C=channels, Z=z_planes)
             planes = [
                 SimpleNamespace(the_c=c, the_z=0, the_t=t, delta_t=t * 250.0,
@@ -89,6 +92,7 @@ def fake_modules(movie, biofile_fails=False):
 class IngestSpeedTests(unittest.TestCase):
     def run_ingest(self, movie, channels, biofile_fails=False):
         Counter.opens = Counter.biofile_opens = 0
+        Counter.memoize = []
         directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
         source = directory / "rec.oir"
         source.write_bytes(b"\x00binary<roi:ROI nothing here")
@@ -119,6 +123,8 @@ class IngestSpeedTests(unittest.TestCase):
         movie = make_movie()
         directory, result = self.run_ingest(movie, [0, 1])
         self.assertEqual(Counter.biofile_opens, 1)
+        self.assertTrue(Counter.memoize and all(value > 0 for value in Counter.memoize),
+                        "every Bio-Formats open must use the memo cache")
         self.assertEqual(Counter.opens, 0, "per-frame re-open path must not be used")
         for channel in (0, 1):
             self.assert_store_matches(directory / f"c{channel}.zarr", movie[:, channel, 0])

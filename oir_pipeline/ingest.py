@@ -3,6 +3,7 @@ from __future__ import annotations
 import mmap
 import os
 import re
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -284,6 +285,25 @@ def _compressor() -> Blosc:
     return Blosc(cname="zstd", clevel=1, shuffle=Blosc.BITSHUFFLE)
 
 
+# Bio-Formats Memoizer: the first open of a recording saves the parsed reader
+# state to config.memo_dir (BIOFORMATS_MEMO_DIR); later opens of the same
+# unchanged file load it instead of re-parsing the whole OIR. aicsimageio opens
+# the file several times per import, so without this every open pays the full
+# parse. Value = minimum parse time (ms) worth caching.
+_MEMOIZE_MS = 1
+
+
+def _open_image(path: Path):
+    from aicsimageio import AICSImage
+    from aicsimageio.readers.bioformats_reader import BioformatsReader
+
+    return AICSImage(path, reader=BioformatsReader, memoize=_MEMOIZE_MS)
+
+
+def _log(message: str) -> None:
+    print(f"[import] {message}", flush=True)
+
+
 @contextmanager
 def _open_planes(image, image_source: Path):
     """Yield a TCZYX dask array whose reads all share ONE open Bio-Formats handle.
@@ -296,7 +316,7 @@ def _open_planes(image, image_source: Path):
     from aicsimageio.readers.bioformats_reader import BioFile
 
     try:
-        handle = BioFile(image_source, series=image.current_scene_index, meta=False)
+        handle = BioFile(image_source, series=image.current_scene_index, memoize=_MEMOIZE_MS)
     except Exception:
         handle = None
     if handle is None or handle.core_meta.shape[-1] != 1:
@@ -349,10 +369,11 @@ def ingest_channels(
 
     callback = progress or (lambda _fraction, _message: None)
     callback(0.01, "Opening OIR metadata")
+    started = time.perf_counter()
     image_source = source
     metadata_source = source
     try:
-        image = AICSImage(image_source, reader=BioformatsReader)
+        image = _open_image(image_source)
     except Exception as exc:
         message = str(exc)
         if "does not support the image" in message or "Unsupported file format" in message:
@@ -360,7 +381,7 @@ def ingest_channels(
             if companion:
                 callback(0.02, f"Using image stack {companion.name}")
                 image_source = companion
-                image = AICSImage(image_source, reader=BioformatsReader)
+                image = _open_image(image_source)
             else:
                 raise ValueError(_unsupported_recording_message(source, exc)) from exc
         else:
@@ -402,6 +423,13 @@ def ingest_channels(
             "integrity": FrameStatsAccumulator(),
         }
 
+    opened = time.perf_counter()
+    try:
+        size_mb = image_source.stat().st_size / 1e6
+    except OSError:
+        size_mb = float("nan")
+    _log(f"{image_source.name}: {size_mb:,.1f} MB, {frames} frames {height}x{width}, "
+         f"channels {channels}; opened in {opened - started:.1f} s")
     with _open_planes(image, image_source) as planes:
         use_open_handle = planes is not None and tuple(planes.shape[0:1] + planes.shape[3:5]) == (frames, height, width)
         for block_start in range(0, frames, _INGEST_BLOCK):
@@ -425,10 +453,16 @@ def ingest_channels(
                 f"Caching frame {block_end} of {frames}",
             )
 
+    pixels_read = time.perf_counter()
+    _log(f"read pixels in {pixels_read - opened:.1f} s "
+         f"({'one open handle' if use_open_handle else 'per-frame fallback'})")
     pixels = image.metadata.images[0].pixels
     pps = image.physical_pixel_sizes
     pixel_size = float(pps.X or pps.Y or 1.0)
+    metadata_read = time.perf_counter()
+    _log(f"read OME metadata in {metadata_read - pixels_read:.1f} s")
     parsed = parse_recording_metadata(metadata_source)
+    _log(f"scanned file for ROIs/stimulation in {time.perf_counter() - metadata_read:.1f} s")
     embedded = parsed["embedded_rois"]
     stimulation_regions = parsed["stimulation_regions"]
     schedule = parsed["schedule"]
@@ -476,5 +510,6 @@ def ingest_channels(
         }
         root.attrs.update(metadata)
         results[channel] = {**metadata, "embedded_rois": embedded}
+    _log(f"total {time.perf_counter() - started:.1f} s")
     callback(1.0, "Recording cached")
     return results
