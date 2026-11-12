@@ -5,7 +5,7 @@ import math
 import numpy as np
 from skimage import morphology
 
-from .geometry import geometry_to_mask, local_ring, shifted_mask
+from .geometry import geometry_to_mask, local_ring
 from .kinetics import analyze_kinetics
 from .timing import validate_timestamps
 from .zarr_compat import zarr
@@ -67,20 +67,6 @@ def trace_metrics(
     }
 
 
-def _mean_trace_for_geometry(
-    movie,
-    registered_mask: np.ndarray,
-    shifts: list[list[float]],
-) -> np.ndarray:
-    values = []
-    for index in range(movie.shape[0]):
-        inverse = tuple(-value for value in shifts[index]) if shifts else (0.0, 0.0)
-        roi_mask = shifted_mask(registered_mask, inverse)
-        frame = np.asarray(movie[index], dtype=np.float32)
-        values.append(_finite_mean(frame[roi_mask]))
-    return np.asarray(values)
-
-
 def measure_trace(
     store_path: str,
     geometry: dict,
@@ -93,14 +79,51 @@ def measure_trace(
     events: list[dict] | None = None,
     background_method: str = "manual",
 ) -> dict:
+    return measure_traces(
+        store_path, [geometry], background_geometry, timestamps_s, pixel_size_um,
+        shifts, all_geometries, baseline, events, background_method,
+    )[0]
+
+
+# Frames decompressed per read. Large enough to amortise per-call overhead,
+# small enough (~16 MB for 512x512 uint16) to keep memory flat on long movies.
+_FRAME_BLOCK = 32
+
+
+def measure_traces(
+    store_path: str,
+    geometries: list[dict],
+    background_geometry: dict,
+    timestamps_s: list[float],
+    pixel_size_um: float,
+    shifts: list[list[float]],
+    all_geometries: list[dict],
+    baseline: tuple[float, float],
+    events: list[dict] | None = None,
+    background_method: str = "manual",
+) -> list[dict]:
+    """Measure several ROIs in a single pass over the cached movie.
+
+    Numerically identical to measuring each ROI separately: every frame is
+    sampled with the same inverse registration shift (sparse coordinates
+    reproduce scipy ``shift(order=0)`` exactly, see tests/test_axon_batch.py),
+    and pixels are averaged in the same row-major order. The movie is read
+    once instead of three times per ROI, and the manual and global
+    backgrounds, which are shared by all ROIs, are computed once.
+    """
     if background_method != "manual":
         raise ValueError("Select manual background explicitly; local/global traces are diagnostic only.")
+    if not geometries:
+        return []
     root = zarr.open_group(store_path, mode="r")
     movie = root["raw"]
     shape = movie.shape[1:]
-    registered_mask = geometry_to_mask(geometry, shape, pixel_size_um)
-    if not registered_mask.any():
-        raise ValueError("ROI geometry produced an empty mask")
+    registered_masks = []
+    for geometry in geometries:
+        mask = geometry_to_mask(geometry, shape, pixel_size_um)
+        if not mask.any():
+            raise ValueError("ROI geometry produced an empty mask")
+        registered_masks.append(mask)
     background_mask = geometry_to_mask(background_geometry, shape, pixel_size_um)
     if not background_mask.any():
         raise ValueError("Background ROI geometry produced an empty mask")
@@ -109,7 +132,7 @@ def measure_trace(
         occupied |= geometry_to_mask(other, shape, pixel_size_um)
     inner_px = max(2, int(round(0.5 / max(pixel_size_um, 1e-6))))
     outer_px = max(inner_px + 2, int(round(2.0 / max(pixel_size_um, 1e-6))))
-    ring = local_ring(registered_mask, inner_px, outer_px) & ~occupied
+    rings = [local_ring(mask, inner_px, outer_px) & ~occupied for mask in registered_masks]
     global_background = ~morphology.dilation(
         occupied, morphology.disk(max(3, int(round(2.0 / pixel_size_um))))
     )
@@ -117,32 +140,36 @@ def measure_trace(
     if global_background.any():
         cutoff = np.percentile(reference[global_background], 55)
         global_background &= reference <= cutoff
+
+    # Row order: [manual background, global background, roi_0, ring_0, roi_1, ring_1, ...]
+    coordinates = [np.nonzero(background_mask), np.nonzero(global_background)]
+    for mask, ring in zip(registered_masks, rings):
+        coordinates.extend([np.nonzero(mask), np.nonzero(ring)])
+    frames = movie.shape[0]
+    values = np.empty((len(coordinates), frames), dtype=float)
+    for block_start in range(0, frames, _FRAME_BLOCK):
+        block = np.asarray(movie[block_start:block_start + _FRAME_BLOCK], dtype=np.float32)
+        for offset, frame in enumerate(block):
+            index = block_start + offset
+            # Registration uses shift(frame, +shift), so registered ROI coordinates
+            # map to original pixels with the inverse shift.
+            inverse = tuple(-value for value in shifts[index]) if shifts else (0.0, 0.0)
+            for row, coords in enumerate(coordinates):
+                yy, xx = _shifted_coordinates(coords, shape, inverse)
+                values[row, index] = _finite_mean(frame[yy, xx])
+
     time = np.asarray(timestamps_s, dtype=float)
-    raw = _mean_trace_for_geometry(movie, registered_mask, shifts)
-    manual_background = _mean_trace_for_geometry(movie, background_mask, shifts)
-    local_values = []
-    global_values = []
-    for index in range(movie.shape[0]):
-        # Registration uses shift(frame, +shift), so registered ROI coordinates
-        # map to original pixels with the inverse shift.
-        inverse = tuple(-value for value in shifts[index]) if shifts else (0.0, 0.0)
-        roi_mask = shifted_mask(registered_mask, inverse)
-        local_mask = shifted_mask(ring, inverse)
-        global_mask = shifted_mask(global_background, inverse)
-        frame = np.asarray(movie[index], dtype=np.float32)
-        local_values.append(
-            _finite_mean(frame[local_mask]) if local_mask.any() else float("nan")
-        )
-        global_values.append(
-            _finite_mean(frame[global_mask]) if global_mask.any() else float("nan")
-        )
-    local_bg = np.asarray(local_values)
-    global_bg = np.asarray(global_values)
-    if not np.isfinite(local_bg).all():
-        local_bg = np.where(np.isfinite(local_bg), local_bg, global_bg)
-    manual_background = np.asarray(manual_background)
-    return _finish_trace(raw, manual_background, local_bg, global_bg, time,
-                         baseline, events, int(registered_mask.sum()))
+    manual_background = values[0]
+    global_bg = values[1]
+    results = []
+    for roi_index, mask in enumerate(registered_masks):
+        raw = values[2 + 2 * roi_index]
+        local_bg = values[3 + 2 * roi_index].copy()
+        if not np.isfinite(local_bg).all():
+            local_bg = np.where(np.isfinite(local_bg), local_bg, global_bg)
+        results.append(_finish_trace(raw, manual_background.copy(), local_bg, global_bg.copy(),
+                                     time, baseline, events, int(mask.sum())))
+    return results
 
 
 def _finish_trace(raw, manual_background, local_bg, global_bg, time,

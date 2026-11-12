@@ -15,7 +15,7 @@ from scipy import ndimage
 from .config import PipelineConfig
 from .colors import PRESENTATION_CLASSES, is_legacy_color, roi_color
 from .db import Database, utc_now
-from .ingest import ingest_recording
+from .ingest import ingest_channels, ingest_recording
 from .geometry import geometry_to_mask, scale_geometry, split_polyline
 from .integrity import movie_integrity_report, trace_integrity_report
 from .kinetics import (
@@ -28,7 +28,7 @@ from .processing import DetectionParameters, detect_structures, register_movie
 from .render import overlay_png, preview_png
 from .synthetic import generate_synthetic_movie
 from .timing import normalize_events, validate_timestamps, verified_timing
-from .traces import default_baseline, measure_trace, measure_axon_traces
+from .traces import default_baseline, measure_traces, measure_axon_traces
 from .zarr_compat import zarr
 
 
@@ -302,6 +302,41 @@ class PipelineService:
         frame_interval_s: float | None = None,
         timing_source: str | None = None,
     ) -> dict[str, Any]:
+        return self._create_projects(
+            source,
+            lambda _channel_count, stem: {channel: name or stem},
+            z_index=z_index,
+            progress=progress,
+            frame_interval_s=frame_interval_s,
+            timing_source=timing_source,
+        )[0]
+
+    def create_channel_projects(
+        self, source: str | Path, name: str | None = None, **kwargs,
+    ) -> list[dict[str, Any]]:
+        """Import up to two channels as independent, channel-labelled analyses.
+
+        Both channels are cached in a single read of the recording.
+        """
+        base_name = name or Path(source).stem
+        return self._create_projects(
+            source,
+            lambda channel_count, _stem: {
+                channel: f"{base_name} · Channel {channel + 1}"
+                for channel in range(min(max(channel_count, 1), 2))
+            },
+            **kwargs,
+        )
+
+    def _create_projects(
+        self,
+        source: str | Path,
+        names_for: Callable[[int, str], dict[int, str]],
+        z_index: int = 0,
+        progress: ProgressCallback | None = None,
+        frame_interval_s: float | None = None,
+        timing_source: str | None = None,
+    ) -> list[dict[str, Any]]:
         source_path = self.config.validate_source(source)
         for project in self.db.list_projects():
             existing_source = Path(project["source_path"]).expanduser().resolve()
@@ -313,62 +348,64 @@ class PipelineService:
                     "This recording is already importing. Please wait for the "
                     "current import to finish before starting it again."
                 )
-        project_id = self.db.create_project(
-            name or source_path.stem,
-            source_path,
-            self.config.projects_dir / "pending",
-        )
-        project_dir = self._project_dir(project_id)
-        project_dir.mkdir(parents=True, exist_ok=True)
-        with self.db.connect() as conn:
-            conn.execute(
-                "UPDATE projects SET project_dir = ? WHERE id = ?",
-                (str(project_dir), project_id),
-            )
+        created: dict[int, str] = {}
+
+        def store_paths(channel_count: int) -> dict[int, Path]:
+            for channel, project_name in names_for(channel_count, source_path.stem).items():
+                project_id = self.db.create_project(
+                    project_name,
+                    source_path,
+                    self.config.projects_dir / "pending",
+                )
+                created[channel] = project_id
+                project_dir = self._project_dir(project_id)
+                project_dir.mkdir(parents=True, exist_ok=True)
+                with self.db.connect() as conn:
+                    conn.execute(
+                        "UPDATE projects SET project_dir = ? WHERE id = ?",
+                        (str(project_dir), project_id),
+                    )
+                self.db.update_project(project_id, status="ingesting")
+            return {
+                channel: self._project_dir(project_id) / "movie.zarr"
+                for channel, project_id in created.items()
+            }
+
         try:
-            self.db.update_project(project_id, status="ingesting")
-            metadata = ingest_recording(
+            ingested = ingest_channels(
                 source_path,
-                project_dir / "movie.zarr",
+                store_paths,
                 self.config,
-                channel,
                 z_index,
                 progress,
                 frame_interval_s=frame_interval_s,
                 timing_source=timing_source,
             )
-            embedded = metadata.pop("embedded_rois")
-            self.db.save_recording(project_id, metadata)
-            self.db.replace_events(project_id, metadata.get("stimulus_events", []))
-            self.db.update_project(
-                project_id,
-                metadata_json=json.dumps(metadata),
-                parameters_json=json.dumps(self.parameters.as_dict()),
-                status="ready",
-            )
-            self._add_metadata_rois(
-                project_id,
-                metadata,
-                embedded,
-                metadata.get("stimulation_regions", []),
-            )
-            return self.project_payload(project_id)
+            payloads = []
+            for channel, project_id in created.items():
+                metadata = ingested[channel]
+                embedded = metadata.pop("embedded_rois")
+                self.db.save_recording(project_id, metadata)
+                self.db.replace_events(project_id, metadata.get("stimulus_events", []))
+                self.db.update_project(
+                    project_id,
+                    metadata_json=json.dumps(metadata),
+                    parameters_json=json.dumps(self.parameters.as_dict()),
+                    status="ready",
+                )
+                self._add_metadata_rois(
+                    project_id,
+                    metadata,
+                    embedded,
+                    metadata.get("stimulation_regions", []),
+                )
+                payloads.append(self.project_payload(project_id))
+            return payloads
         except Exception as exc:
-            self.db.update_project(project_id, status="failed", error=str(exc))
+            for project_id in created.values():
+                if self.db.get_project(project_id)["status"] != "ready":
+                    self.db.update_project(project_id, status="failed", error=str(exc))
             raise
-
-    def create_channel_projects(
-        self, source: str | Path, name: str | None = None, **kwargs,
-    ) -> list[dict[str, Any]]:
-        """Import up to two channels as independent, channel-labelled analyses."""
-        base_name = name or Path(source).stem
-        first = self.create_project(source, f"{base_name} · Channel 1", channel=0, **kwargs)
-        projects = [first]
-        if first["project"]["metadata"]["channels"] >= 2:
-            projects.append(self.create_project(
-                source, f"{base_name} · Channel 2", channel=1, **kwargs,
-            ))
-        return projects
 
     def create_synthetic_project(
         self, seed: int = 7, name: str = "Synthetic calibration"
@@ -945,14 +982,29 @@ class PipelineService:
         baseline: tuple[float, float] | None = None,
         background_method: str = "manual",
     ) -> dict[str, Any]:
+        return self.get_or_measure_traces(
+            project_id, [roi_id], baseline, background_method,
+        )[0]
+
+    def get_or_measure_traces(
+        self,
+        project_id: str,
+        roi_ids: list[str],
+        baseline: tuple[float, float] | None = None,
+        background_method: str = "manual",
+    ) -> list[dict[str, Any]]:
+        """Return cached traces, measuring every missing ROI in one movie pass."""
+        if not roi_ids:
+            return []
         project = self.db.get_project(project_id)
         recording = self.db.get_recording(project_id)
-        roi = self.db.get_roi(roi_id)
-        if roi["class_name"] == "background":
-            raise BackgroundRoiError(
-                "Select a Soma, Axon, or Stim ROI to calculate fluorescence; "
-                "the Background ROI is used for subtraction."
-            )
+        selected = [self.db.get_roi(roi_id) for roi_id in roi_ids]
+        for roi in selected:
+            if roi["class_name"] == "background":
+                raise BackgroundRoiError(
+                    "Select a Soma, Axon, or Stim ROI to calculate fluorescence; "
+                    "the Background ROI is used for subtraction."
+                )
         rois = self.db.list_rois(project_id, include_hidden=False)
         events = self.db.list_events(project_id)
         timestamps = np.asarray(recording["timestamps_s"], dtype=float)
@@ -970,63 +1022,73 @@ class PipelineService:
             f"manual_background:{background_roi['id']}:"
             f"r{background_roi['revision']}:dff_v6_explicit_events_half_open"
         )
-        existing = self.db.get_trace(roi_id)
-        if (
-            existing is not None
-            and existing["method"] == cache_method
-            and existing["baseline_start_s"] == selected_baseline[0]
-            and existing["baseline_end_s"] == selected_baseline[1]
-        ):
-            return existing
-        try:
-            trace = measure_trace(
-                str(Path(project["project_dir"]) / "movie.zarr"),
-                roi["geometry"],
-                background_roi["geometry"],
-                recording["timestamps_s"],
-                recording["pixel_size_um"] or 1.0,
-                recording["shifts"],
-                [
-                    item["geometry"]
-                    for item in rois
-                    if item["status"] != "rejected"
-                ],
-                selected_baseline,
-                events,
-                background_method,
-            )
-        except RuntimeError as exc:
-            if not _is_cache_corruption(exc):
-                raise
-            raise CacheCorruptionError(
-                "This project's cached movie is damaged. "
-                "Click Repair cached movie to rebuild it from the original recording; "
-                "your ROIs will be preserved."
-            ) from exc
-        movie_report = self.integrity_report(project_id)
-        trace_report = trace_integrity_report(
-            trace["time_s"],
-            {
-                "raw": trace["raw"],
-                "corrected": trace["corrected"],
-                "dff": trace["dff"],
-            },
-            movie_report=movie_report,
-        )
-        trace_report["acknowledged"] = movie_report.get("acknowledged", False)
-        trace_report["acknowledged_at"] = movie_report.get("acknowledged_at")
-        trace["integrity"] = trace_report
-        trace["potentially_invalid"] = bool(trace_report.get("suspicious"))
-        for item in trace.get("kinetics") or []:
-            item["potentially_invalid"] = bool(trace_report.get("suspicious"))
-        self.db.replace_trace(
-            roi_id,
-            cache_method,
-            selected_baseline[0],
-            selected_baseline[1],
-            trace,
-        )
-        return self.db.get_trace(roi_id) or {"data": trace}
+        results: dict[str, dict[str, Any]] = {}
+        missing = []
+        for roi in selected:
+            if roi["id"] in results or any(roi["id"] == item["id"] for item in missing):
+                continue
+            existing = self.db.get_trace(roi["id"])
+            if (
+                existing is not None
+                and existing["method"] == cache_method
+                and existing["baseline_start_s"] == selected_baseline[0]
+                and existing["baseline_end_s"] == selected_baseline[1]
+            ):
+                results[roi["id"]] = existing
+            else:
+                missing.append(roi)
+        if missing:
+            try:
+                measured = measure_traces(
+                    str(Path(project["project_dir"]) / "movie.zarr"),
+                    [roi["geometry"] for roi in missing],
+                    background_roi["geometry"],
+                    recording["timestamps_s"],
+                    recording["pixel_size_um"] or 1.0,
+                    recording["shifts"],
+                    [
+                        item["geometry"]
+                        for item in rois
+                        if item["status"] != "rejected"
+                    ],
+                    selected_baseline,
+                    events,
+                    background_method,
+                )
+            except RuntimeError as exc:
+                if not _is_cache_corruption(exc):
+                    raise
+                raise CacheCorruptionError(
+                    "This project's cached movie is damaged. "
+                    "Click Repair cached movie to rebuild it from the original recording; "
+                    "your ROIs will be preserved."
+                ) from exc
+            movie_report = self.integrity_report(project_id)
+            for roi, trace in zip(missing, measured):
+                trace_report = trace_integrity_report(
+                    trace["time_s"],
+                    {
+                        "raw": trace["raw"],
+                        "corrected": trace["corrected"],
+                        "dff": trace["dff"],
+                    },
+                    movie_report=movie_report,
+                )
+                trace_report["acknowledged"] = movie_report.get("acknowledged", False)
+                trace_report["acknowledged_at"] = movie_report.get("acknowledged_at")
+                trace["integrity"] = trace_report
+                trace["potentially_invalid"] = bool(trace_report.get("suspicious"))
+                for item in trace.get("kinetics") or []:
+                    item["potentially_invalid"] = bool(trace_report.get("suspicious"))
+                self.db.replace_trace(
+                    roi["id"],
+                    cache_method,
+                    selected_baseline[0],
+                    selected_baseline[1],
+                    trace,
+                )
+                results[roi["id"]] = self.db.get_trace(roi["id"]) or {"data": trace}
+        return [results[roi_id] for roi_id in roi_ids]
 
     def axon_profile(
         self,

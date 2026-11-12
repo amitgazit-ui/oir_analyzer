@@ -715,11 +715,11 @@ def _measure_presentation_traces(
     included_rois: list[dict],
     baseline: tuple[float, float] | None = None,
 ) -> list[tuple[dict, dict]]:
-    traces = []
-    for roi in included_rois:
-        trace = service.get_or_measure_trace(project_id, roi["id"], baseline=baseline)
-        traces.append((roi, trace["data"]))
-    return traces
+    # One pass over the movie for every ROI that is not cached yet.
+    measured = service.get_or_measure_traces(
+        project_id, [roi["id"] for roi in included_rois], baseline=baseline,
+    )
+    return [(roi, trace["data"]) for roi, trace in zip(included_rois, measured)]
 
 
 def _prepare_summary_assets(
@@ -942,6 +942,19 @@ def build_aggregate_export(
         raise ValueError("Select at least one ROI for aggregate export.")
     traces: list[tuple[dict, dict, dict]] = []
     axon_profiles: list[tuple[dict, dict, dict]] = []
+    # Warm the trace cache with one movie pass per recording; the loop below
+    # then reads from cache and still reports any per-ROI error as before.
+    by_project: dict[str, list[str]] = {}
+    for roi_id in selected_roi_ids:
+        roi = service.db.get_roi(roi_id)
+        if roi["class_name"] != "background" and roi["visible"] and roi["status"] == "accepted":
+            by_project.setdefault(roi["project_id"], []).append(roi_id)
+    for project_id, roi_ids in by_project.items():
+        if len(roi_ids) > 1:
+            try:
+                service.get_or_measure_traces(project_id, roi_ids)
+            except Exception:
+                pass
     for roi_id in selected_roi_ids:
         roi = service.db.get_roi(roi_id)
         if roi["class_name"] == "background":

@@ -23,8 +23,8 @@ class ExportBaselineTests(unittest.TestCase):
 
     def test_every_exported_roi_receives_selected_baseline(self):
         service = Mock()
-        service.get_or_measure_trace.return_value = {'data': {'raw': [1, 2]}}
-        _measure_presentation_traces(service, 'project', [{'id': 'a'}, {'id': 'b'}], baseline=(0, 10))
-        self.assertEqual(service.get_or_measure_trace.call_count, 2)
-        for call in service.get_or_measure_trace.call_args_list:
-            self.assertEqual(call.kwargs['baseline'], (0, 10))
+        service.get_or_measure_traces.return_value = [{'data': {'raw': [1, 2]}}, {'data': {'raw': [3, 4]}}]
+        traces = _measure_presentation_traces(service, 'project', [{'id': 'a'}, {'id': 'b'}], baseline=(0, 10))
+        service.get_or_measure_traces.assert_called_once_with('project', ['a', 'b'], baseline=(0, 10))
+        self.assertEqual([roi['id'] for roi, _data in traces], ['a', 'b'])
+        self.assertEqual(traces[1][1], {'raw': [3, 4]})

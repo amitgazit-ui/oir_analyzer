@@ -55,6 +55,62 @@ def _exact_pair_indices_movie(movie) -> list[int]:
     return indices
 
 
+FRAME_STATS_KEY = "integrity_frame_stats_v1"
+
+
+class FrameStatsAccumulator:
+    """Collect integrity statistics while frames stream past (e.g. during import).
+
+    Produces exactly what _frame_stats and _exact_pair_indices_movie compute,
+    so a movie never has to be re-read just to check its integrity.
+    """
+
+    def __init__(self) -> None:
+        self.means: list[float] = []
+        self.stds: list[float] = []
+        self.pair_indices: list[int] = []
+        self._previous: np.ndarray | None = None
+
+    def add(self, frame: np.ndarray) -> None:
+        index = len(self.means)
+        as_float = np.asarray(frame, dtype=np.float64)
+        self.means.append(float(np.mean(as_float)))
+        self.stds.append(float(np.std(as_float)))
+        if index % 2 == 1 and self._previous is not None:
+            if np.array_equal(self._previous, np.asarray(frame)):
+                self.pair_indices.append(index - 1)
+        self._previous = np.array(frame, copy=True) if index % 2 == 0 else None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"means": self.means, "stds": self.stds, "pair_indices": self.pair_indices}
+
+
+def store_frame_stats(movie, stats: dict[str, Any]) -> None:
+    movie.attrs[FRAME_STATS_KEY] = {"frames": int(movie.shape[0]), **stats}
+
+
+def _cached_frame_stats(store_path: str | Path, movie) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Per-frame statistics, computed once per cached movie and then reused.
+
+    The cache lives in the movie's own attributes, so re-importing or repairing
+    the movie (which recreates the store) discards it automatically.
+    """
+    cached = movie.attrs.get(FRAME_STATS_KEY)
+    if cached and cached.get("frames") == int(movie.shape[0]):
+        return (np.asarray(cached["means"], dtype=float),
+                np.asarray(cached["stds"], dtype=float),
+                [int(i) for i in cached["pair_indices"]])
+    accumulator = FrameStatsAccumulator()
+    for index in range(movie.shape[0]):
+        accumulator.add(np.asarray(movie[index]))
+    stats = accumulator.as_dict()
+    try:
+        store_frame_stats(zarr.open_group(str(store_path), mode="a")["raw"], stats)
+    except Exception:
+        pass  # read-only location: still correct, just not cached
+    return np.asarray(stats["means"]), np.asarray(stats["stds"]), stats["pair_indices"]
+
+
 def _exact_pair_indices_trace(values: np.ndarray) -> list[int]:
     indices = []
     for index in range(0, max(values.size - 1, 0), 2):
@@ -164,8 +220,7 @@ def movie_integrity_report(
             )
         )
 
-    means, stds = _frame_stats(movie)
-    pair_indices = _exact_pair_indices_movie(movie)
+    means, stds, pair_indices = _cached_frame_stats(store_path, movie)
     pair_total = detected_frames // 2
     pair_fraction = len(pair_indices) / pair_total if pair_total else 0.0
     pair_run = _longest_even_pair_run(pair_indices)
