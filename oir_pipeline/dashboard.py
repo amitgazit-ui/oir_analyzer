@@ -42,6 +42,45 @@ def clean(value):
     return value
 
 
+def _prefetch_traces(service, ids, options, start, end, measured):
+    """Measure all uncached selected ROIs with one movie pass per recording.
+
+    Uses the same cache key the per-ROI loop in _compare uses. Anything
+    unusual (missing events, invalid ROI, ...) is left to that loop so users
+    get exactly the same validation messages as before.
+    """
+    if not hasattr(service, "get_or_measure_traces"):
+        return
+    groups = {}
+    for rid in ids:
+        if rid.startswith("csv:"):
+            continue
+        try:
+            roi = service.db.get_roi(rid)
+            if roi["status"] != "accepted" or not roi["visible"] or roi["class_name"] == "background":
+                continue
+            pid = roi["project_id"]
+            events = sorted(service.db.list_events(pid), key=lambda e: float(e["start_s"]))
+            time = service.db.get_recording(pid)["timestamps_s"]
+            cycle = int(options.get("cycle_index", 0))
+            offset = float(events[cycle]["start_s"]) if options.get("alignment", "start") == "stimulus" else time[0]
+            baseline_offset = float(events[0]["start_s"]) if options.get("cycle_mode") in {"separate", "average"} else offset
+            baseline = (float(start + baseline_offset), float(end + baseline_offset))
+        except Exception:
+            continue
+        if (rid,) + baseline not in measured:
+            groups.setdefault((pid, baseline), []).append(rid)
+    for (pid, baseline), roi_ids in groups.items():
+        if len(roi_ids) < 2:
+            continue
+        try:
+            traces = service.get_or_measure_traces(pid, roi_ids, baseline)
+        except Exception:
+            continue
+        for rid, trace in zip(roi_ids, traces):
+            measured[(rid,) + baseline] = trace["data"]
+
+
 def _compare(service, options, measured=None):
     ids = list(dict.fromkeys(options.get("roi_ids", [])))
     if not ids:
@@ -58,6 +97,7 @@ def _compare(service, options, measured=None):
     classes = set()
     recordings = {}
     measured = {} if measured is None else measured
+    _prefetch_traces(service, ids, options, start, end, measured)
     for rid in ids:
         imported = rid.startswith("csv:")
         csv_data = csv_trace = None

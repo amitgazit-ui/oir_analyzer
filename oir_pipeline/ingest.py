@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import mmap
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import numpy as np
 from numcodecs import Blosc
@@ -109,20 +111,82 @@ def _quantity_seconds(value: Any, bare_values_are_ms: bool = False) -> float | N
             return None
 
 
+@contextmanager
+def _metadata_bytes(path: str | Path) -> Iterator[bytes | mmap.mmap]:
+    """Memory-map the recording so metadata regexes scan it without copying it into RAM.
+
+    Searching the raw bytes is equivalent to searching their latin-1 decoding
+    (one byte per character, ASCII-only patterns); matched groups are decoded
+    with latin-1 to return identical strings.
+    """
+    with open(path, "rb") as handle:
+        try:
+            mapped = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        except ValueError:  # empty file cannot be mapped
+            yield b""
+            return
+        try:
+            yield mapped
+        finally:
+            mapped.close()
+
+
+def _groups(match: re.Match) -> dict[str, str | None]:
+    return {
+        key: value.decode("latin1") if value is not None else None
+        for key, value in match.groupdict().items()
+    }
+
+
+_EMBEDDED_ROI_PATTERN = re.compile(
+    rb'<roi:ROI[^>]*xsi:type="roi:AnalysisROI"[^>]*'
+    rb'id="(?P<id>[^"]+)"[^>]*name="(?P<name>[^"]*)"[^>]*'
+    rb'(?:objectId="(?P<object>[^"]*)")?[^>]*>.*?'
+    rb'<marker:coordinates[^>]*height="(?P<height>\d+)"[^>]*'
+    rb'width="(?P<width>\d+)"[^>]*x="(?P<x>-?\d+)"[^>]*'
+    rb'y="(?P<y>-?\d+)"[^>]*/>.*?</roi:ROI>',
+    re.DOTALL,
+)
+
+_STIMULATION_REGION_PATTERN = re.compile(
+    rb'<roi:ROI[^>]*xsi:type="roi:LSMStimulationROI"[^>]*'
+    rb'id="(?P<id>[1-9][^"]*)"[^>]*name="(?P<name>[^"]*)"[^>]*>.*?'
+    rb'<marker:coordinates[^>]*height="(?P<height>\d+)"[^>]*'
+    rb'width="(?P<width>\d+)"[^>]*x="(?P<x>-?\d+)"[^>]*'
+    rb'y="(?P<y>-?\d+)"[^>]*/>.*?</roi:ROI>',
+    re.DOTALL,
+)
+
+_STIMULATION_SCHEDULE_PATTERN = re.compile(
+    rb'<fvCommonparam:synchronizedAcquisitionParamList '
+    rb'xsi:type="fvCommonparam:StimulationSynchronizedAcquisitionParam">'
+    rb'.*?<commonparam:frame>(?P<frame>\d+)</commonparam:frame>'
+    rb'.*?<fvCommonparam:stimulationFrameCount>(?P<count>\d+)'
+    rb'</fvCommonparam:stimulationFrameCount>.*?'
+    rb'</fvCommonparam:synchronizedAcquisitionParamList>',
+    re.DOTALL,
+)
+
+
+def parse_recording_metadata(path: str | Path) -> dict[str, Any]:
+    """Embedded ROIs, stimulation regions and schedule from a single file scan."""
+    with _metadata_bytes(path) as data:
+        return {
+            "embedded_rois": _parse_embedded_rois(data),
+            "stimulation_regions": _parse_stimulation_regions(data),
+            "schedule": _parse_stimulation_schedule(data),
+        }
+
+
 def parse_embedded_rois(path: str | Path) -> list[dict[str, Any]]:
-    text = Path(path).read_bytes().decode("latin1", errors="ignore")
-    pattern = re.compile(
-        r'<roi:ROI[^>]*xsi:type="roi:AnalysisROI"[^>]*'
-        r'id="(?P<id>[^"]+)"[^>]*name="(?P<name>[^"]*)"[^>]*'
-        r'(?:objectId="(?P<object>[^"]*)")?[^>]*>.*?'
-        r'<marker:coordinates[^>]*height="(?P<height>\d+)"[^>]*'
-        r'width="(?P<width>\d+)"[^>]*x="(?P<x>-?\d+)"[^>]*'
-        r'y="(?P<y>-?\d+)"[^>]*/>.*?</roi:ROI>',
-        re.DOTALL,
-    )
+    with _metadata_bytes(path) as data:
+        return _parse_embedded_rois(data)
+
+
+def _parse_embedded_rois(data) -> list[dict[str, Any]]:
     unique: dict[str, dict[str, Any]] = {}
-    for match in pattern.finditer(text):
-        item = match.groupdict()
+    for match in _EMBEDDED_ROI_PATTERN.finditer(data):
+        item = _groups(match)
         key = item.get("object") or (
             f"{item['id']}:{item['x']}:{item['y']}:{item['width']}:{item['height']}"
         )
@@ -145,18 +209,14 @@ def parse_embedded_rois(path: str | Path) -> list[dict[str, Any]]:
 
 
 def parse_stimulation_regions(path: str | Path) -> list[dict[str, Any]]:
-    text = Path(path).read_bytes().decode("latin1", errors="ignore")
-    pattern = re.compile(
-        r'<roi:ROI[^>]*xsi:type="roi:LSMStimulationROI"[^>]*'
-        r'id="(?P<id>[1-9][^"]*)"[^>]*name="(?P<name>[^"]*)"[^>]*>.*?'
-        r'<marker:coordinates[^>]*height="(?P<height>\d+)"[^>]*'
-        r'width="(?P<width>\d+)"[^>]*x="(?P<x>-?\d+)"[^>]*'
-        r'y="(?P<y>-?\d+)"[^>]*/>.*?</roi:ROI>',
-        re.DOTALL,
-    )
+    with _metadata_bytes(path) as data:
+        return _parse_stimulation_regions(data)
+
+
+def _parse_stimulation_regions(data) -> list[dict[str, Any]]:
     unique: dict[str, dict[str, Any]] = {}
-    for match in pattern.finditer(text):
-        item = match.groupdict()
+    for match in _STIMULATION_REGION_PATTERN.finditer(data):
+        item = _groups(match)
         unique.setdefault(
             item["id"],
             {
@@ -176,17 +236,12 @@ def parse_stimulation_regions(path: str | Path) -> list[dict[str, Any]]:
 
 
 def parse_stimulation_schedule(path: str | Path) -> dict[str, int] | None:
-    text = Path(path).read_bytes().decode("latin1", errors="ignore")
-    block = re.search(
-        r'<fvCommonparam:synchronizedAcquisitionParamList '
-        r'xsi:type="fvCommonparam:StimulationSynchronizedAcquisitionParam">'
-        r'.*?<commonparam:frame>(?P<frame>\d+)</commonparam:frame>'
-        r'.*?<fvCommonparam:stimulationFrameCount>(?P<count>\d+)'
-        r'</fvCommonparam:stimulationFrameCount>.*?'
-        r'</fvCommonparam:synchronizedAcquisitionParamList>',
-        text,
-        re.DOTALL,
-    )
+    with _metadata_bytes(path) as data:
+        return _parse_stimulation_schedule(data)
+
+
+def _parse_stimulation_schedule(data) -> dict[str, int] | None:
+    block = _STIMULATION_SCHEDULE_PATTERN.search(data)
     if not block:
         return None
     return {
@@ -218,6 +273,43 @@ def acquisition_timing(pixels, frames, channel=0, z_index=0, frame_interval_s=No
     return timestamps, timing_source, timing_kind
 
 
+# Frames read from Bio-Formats per block: bounds memory (~16 MB per channel
+# for 512x512 uint16) while keeping per-call overhead negligible.
+_INGEST_BLOCK = 32
+
+
+def _compressor() -> Blosc:
+    # zstd level 1 is lossless like the previous level 5, ~4x faster to write,
+    # and within ~2% of the file size. Existing stores keep their own setting.
+    return Blosc(cname="zstd", clevel=1, shuffle=Blosc.BITSHUFFLE)
+
+
+@contextmanager
+def _open_planes(image, image_source: Path):
+    """Yield a TCZYX dask array whose reads all share ONE open Bio-Formats handle.
+
+    aicsimageio's default dask array re-opens the recording (a full Bio-Formats
+    setId/metadata parse) for every chunk computed while the file is closed,
+    i.e. once per frame. Keeping a BioFile open makes each frame a plain read.
+    Falls back to the original per-frame path if the layout is unexpected.
+    """
+    from aicsimageio.readers.bioformats_reader import BioFile
+
+    try:
+        handle = BioFile(image_source, series=image.current_scene_index, meta=False)
+    except Exception:
+        handle = None
+    if handle is None or handle.core_meta.shape[-1] != 1:
+        if handle is not None:
+            handle.close()
+        yield None
+        return
+    try:
+        yield handle.to_dask()
+    finally:
+        handle.close()
+
+
 def ingest_recording(
     source: Path,
     store_path: Path,
@@ -228,6 +320,29 @@ def ingest_recording(
     frame_interval_s: float | None = None,
     timing_source: str | None = None,
 ) -> dict[str, Any]:
+    return ingest_channels(
+        source, {channel: store_path}, config, z_index, progress,
+        frame_interval_s=frame_interval_s, timing_source=timing_source,
+    )[channel]
+
+
+def ingest_channels(
+    source: Path,
+    store_paths: dict[int, Path] | Callable[[int], dict[int, Path]],
+    config: PipelineConfig,
+    z_index: int = 0,
+    progress: ProgressCallback | None = None,
+    frame_interval_s: float | None = None,
+    timing_source: str | None = None,
+) -> dict[int, dict[str, Any]]:
+    """Cache one or more channels of a recording in a single read of the file.
+
+    ``store_paths`` maps channel -> zarr path, or is a callable that receives the
+    recording's channel count (known only once the file is open) and returns
+    that mapping.
+    """
+    from .integrity import FrameStatsAccumulator, store_frame_stats
+
     configure_bioformats(config)
     from aicsimageio import AICSImage
     from aicsimageio.readers.bioformats_reader import BioformatsReader
@@ -251,78 +366,115 @@ def ingest_recording(
         else:
             raise
     dims = image.dims
-    if channel < 0 or z_index < 0 or channel >= dims.C or z_index >= dims.Z:
-        raise ValueError(
-            f"Requested C={channel}, Z={z_index}; recording has C={dims.C}, Z={dims.Z}"
+    if callable(store_paths):
+        store_paths = store_paths(int(dims.C))
+    channels = list(store_paths)
+    for channel in channels:
+        if channel < 0 or z_index < 0 or channel >= dims.C or z_index >= dims.Z:
+            raise ValueError(
+                f"Requested C={channel}, Z={z_index}; recording has C={dims.C}, Z={dims.Z}"
+            )
+    delayed = {
+        channel: image.get_image_dask_data("TYX", C=channel, Z=z_index)
+        for channel in channels
+    }
+    first = delayed[channels[0]]
+    frames, height, width = map(int, first.shape)
+    dtype = first.dtype
+    compressor = _compressor()
+    stores = {}
+    for channel, store_path in store_paths.items():
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        root = zarr.open_group(str(store_path), mode="w")
+        movie = root.create_dataset(
+            "raw",
+            shape=(frames, height, width),
+            chunks=(1, min(512, height), min(512, width)),
+            dtype=dtype,
+            compressor=compressor,
+            overwrite=True,
         )
-    delayed = image.get_image_dask_data("TYX", C=channel, Z=z_index)
-    frames, height, width = map(int, delayed.shape)
-    store_path.parent.mkdir(parents=True, exist_ok=True)
-    root = zarr.open_group(str(store_path), mode="w")
-    compressor = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
-    movie = root.create_dataset(
-        "raw",
-        shape=(frames, height, width),
-        chunks=(1, min(512, height), min(512, width)),
-        dtype=delayed.dtype,
-        compressor=compressor,
-        overwrite=True,
-    )
-    sum_image = np.zeros((height, width), dtype=np.float64)
-    sum_sq = np.zeros((height, width), dtype=np.float64)
-    for index in range(frames):
-        frame = np.asarray(delayed[index].compute())
-        movie[index] = frame
-        float_frame = frame.astype(np.float64)
-        sum_image += float_frame
-        sum_sq += float_frame * float_frame
-        callback(
-            0.05 + 0.75 * (index + 1) / frames,
-            f"Caching frame {index + 1} of {frames}",
-        )
-    mean = (sum_image / frames).astype(np.float32)
-    variance = np.maximum(sum_sq / frames - mean.astype(np.float64) ** 2, 0)
-    std = np.sqrt(variance).astype(np.float32)
-    root.create_dataset("mean_raw", data=mean, compressor=compressor, overwrite=True)
-    root.create_dataset("std_raw", data=std, compressor=compressor, overwrite=True)
+        stores[channel] = {
+            "root": root,
+            "movie": movie,
+            "sum": np.zeros((height, width), dtype=np.float64),
+            "sum_sq": np.zeros((height, width), dtype=np.float64),
+            "integrity": FrameStatsAccumulator(),
+        }
+
+    with _open_planes(image, image_source) as planes:
+        use_open_handle = planes is not None and tuple(planes.shape[0:1] + planes.shape[3:5]) == (frames, height, width)
+        for block_start in range(0, frames, _INGEST_BLOCK):
+            block_end = min(frames, block_start + _INGEST_BLOCK)
+            for channel in channels:
+                if use_open_handle:
+                    block = np.asarray(planes[block_start:block_end, channel, z_index].compute(scheduler="synchronous"))
+                else:
+                    block = np.stack([np.asarray(delayed[channel][index].compute())
+                                      for index in range(block_start, block_end)])
+                block = block.astype(dtype, copy=False)
+                state = stores[channel]
+                state["movie"][block_start:block_end] = block
+                for frame in block:
+                    float_frame = frame.astype(np.float64)
+                    state["sum"] += float_frame
+                    state["sum_sq"] += float_frame * float_frame
+                    state["integrity"].add(frame)
+            callback(
+                0.05 + 0.75 * block_end / frames,
+                f"Caching frame {block_end} of {frames}",
+            )
 
     pixels = image.metadata.images[0].pixels
-    timestamps, timing_source, timing_kind = acquisition_timing(
-        pixels, frames, channel, z_index, frame_interval_s, timing_source)
     pps = image.physical_pixel_sizes
     pixel_size = float(pps.X or pps.Y or 1.0)
-    embedded = parse_embedded_rois(metadata_source)
-    stimulation_regions = parse_stimulation_regions(metadata_source)
-    schedule = parse_stimulation_schedule(metadata_source)
-    stimulus_events = []
-    # A synchronized acquisition configuration is not evidence of an external puff.
-    # Preserve it for review, but require a recorded event with known semantics.
-    metadata = {
-        "source_name": source.name,
-        "image_source_name": image_source.name,
-        "image_source_path": str(image_source),
-        "metadata_source_name": metadata_source.name,
-        "metadata_source_path": str(metadata_source),
-        "frames": frames,
-        "height": height,
-        "width": width,
-        "channels": int(dims.C),
-        "z_planes": int(dims.Z),
-        "channel": channel,
-        "z_index": z_index,
-        "pixel_size_um": pixel_size,
-        "timestamps_s": timestamps,
-        "timing_source": timing_source,
-        "timing_kind": timing_kind,
-        "frame_interval_s": frame_interval_s if timing_kind == "verified_interval" else None,
-        "frame_indexing": "zero-based",
-        "unverified_stimulation_schedule": schedule,
-        "embedded_roi_count": len(embedded),
-        "stimulation_regions": stimulation_regions,
-        "stimulus_events": stimulus_events,
-        "bioformats_version": str(BioformatsReader.bioformats_version()),
-        "dtype": str(delayed.dtype),
-    }
-    root.attrs.update(metadata)
+    parsed = parse_recording_metadata(metadata_source)
+    embedded = parsed["embedded_rois"]
+    stimulation_regions = parsed["stimulation_regions"]
+    schedule = parsed["schedule"]
+    results = {}
+    for channel in channels:
+        state = stores[channel]
+        root = state["root"]
+        mean = (state["sum"] / frames).astype(np.float32)
+        variance = np.maximum(state["sum_sq"] / frames - mean.astype(np.float64) ** 2, 0)
+        std = np.sqrt(variance).astype(np.float32)
+        root.create_dataset("mean_raw", data=mean, compressor=compressor, overwrite=True)
+        root.create_dataset("std_raw", data=std, compressor=compressor, overwrite=True)
+        store_frame_stats(state["movie"], state["integrity"].as_dict())
+
+        timestamps, channel_timing_source, timing_kind = acquisition_timing(
+            pixels, frames, channel, z_index, frame_interval_s, timing_source)
+        stimulus_events = []
+        # A synchronized acquisition configuration is not evidence of an external puff.
+        # Preserve it for review, but require a recorded event with known semantics.
+        metadata = {
+            "source_name": source.name,
+            "image_source_name": image_source.name,
+            "image_source_path": str(image_source),
+            "metadata_source_name": metadata_source.name,
+            "metadata_source_path": str(metadata_source),
+            "frames": frames,
+            "height": height,
+            "width": width,
+            "channels": int(dims.C),
+            "z_planes": int(dims.Z),
+            "channel": channel,
+            "z_index": z_index,
+            "pixel_size_um": pixel_size,
+            "timestamps_s": timestamps,
+            "timing_source": channel_timing_source,
+            "timing_kind": timing_kind,
+            "frame_interval_s": frame_interval_s if timing_kind == "verified_interval" else None,
+            "frame_indexing": "zero-based",
+            "unverified_stimulation_schedule": schedule,
+            "embedded_roi_count": len(embedded),
+            "stimulation_regions": stimulation_regions,
+            "stimulus_events": stimulus_events,
+            "bioformats_version": str(BioformatsReader.bioformats_version()),
+            "dtype": str(dtype),
+        }
+        root.attrs.update(metadata)
+        results[channel] = {**metadata, "embedded_rois": embedded}
     callback(1.0, "Recording cached")
-    return {**metadata, "embedded_rois": embedded}
+    return results
