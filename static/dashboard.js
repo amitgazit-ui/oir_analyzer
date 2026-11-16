@@ -1,9 +1,11 @@
 const $ = id => document.getElementById(id);
 let currentOptions = null, imageUrl = null;
 let nativePreviewTimer=null, nativePreviewSequence=0, nativePreviewUrl=null;
+const hiddenPreviewRois=new Set();
+let comparisonPlotSequence=0;
 async function request(url, options) {
   const response = await fetch(url, options);
-  if (!response.ok) {const data = await response.json(); throw Error(data.error || 'Request failed');}
+  if (!response.ok) {let data={};try{data=await response.json();}catch{} throw Error(data.error || `Request failed (${response.status}). Try a smaller upload or reload the dashboard.`);}
   return response;
 }
 const post = options => ({method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(options)});
@@ -16,9 +18,9 @@ function table(target, rows, columns) {
 let catalogProjects = [], labelTarget = null;
 const labelFields = ['experiment_type','condition','sensor','protocol','culture','well','fov'];
 const groupKey = p => JSON.stringify(['experiment_type','condition','sensor','protocol'].map(k=>(p.profile?.[k]||'').toLowerCase()));
-function selectedInputs(){return [...$('catalog').querySelectorAll('input[type=checkbox]:checked')].filter(e=>!e.closest('.project').hidden&&!e.parentElement.hidden);}
+function selectedInputs(){return [...$('catalog').querySelectorAll('input[type=checkbox]:checked')].filter(e=>(!$('group-filter').value||e.closest('.project').dataset.group===$('group-filter').value)&&!e.parentElement.hidden&&!e.disabled);}
 function selectedRecordings(){return [...new Set(selectedInputs().map(e=>e.closest('.project').dataset.id))];}
-function countSelection(){ localStorage.setItem('oir-dashboard-rois',JSON.stringify([...$('catalog').querySelectorAll('input:checked')].map(e=>e.value))); $('selection-count').textContent=`${selectedInputs().length} ROIs in ${selectedRecordings().length} recordings selected`; scheduleNativePreview(); }
+function countSelection(){ try{localStorage.setItem('oir-dashboard-rois',JSON.stringify([...$('catalog').querySelectorAll('input:checked')].map(e=>e.value)));}catch{} $('selection-count').textContent=`${selectedInputs().length} ROIs in ${selectedRecordings().length} recordings selected` + (selectedInputs().some(e=>e.closest('.project').hidden)?' (includes selected recordings hidden by search)':''); scheduleNativePreview(); }
 function filterCatalog(){
   for(const section of $('catalog').querySelectorAll('.project')){
     section.hidden=!section.dataset.search.includes($('search').value.toLowerCase())||Boolean($('group-filter').value&&section.dataset.group!==$('group-filter').value);
@@ -33,6 +35,9 @@ function editLabels(project){
   $('label-editor').open=true;
 }
 async function initialize() {
+  $('group-filter').disabled=true;
+  $('group-status').textContent='Loading saved recordings and experiment labels… If this takes a while, check that the project folder is downloaded from iCloud.';
+  $('retry-catalog').hidden=true;
   try {
     const data = await (await request('/api/dashboard/catalog')).json();catalogProjects=data.projects;
     let saved=[];try{saved=JSON.parse(localStorage.getItem('oir-dashboard-rois')||'[]');}catch{}
@@ -64,11 +69,20 @@ async function initialize() {
       if(!p.id.startsWith('csv:')){const link=document.createElement('a');link.className='button secondary';link.textContent='Review movie';link.href='/?project='+encodeURIComponent(p.id);actions.append(link);}
       summary.after(actions);$('catalog').append(section);
     });
+    $('group-filter').disabled=false;
+    $('group-status').textContent=`${groups.size} experiment groups from ${data.projects.length} recordings`;
     filterCatalog();
-    if(!$('group-filter').value){const first=data.projects.find(p=>p.id.startsWith('csv:')&&p.profile?.condition);if(first){$('group-filter').value=groupKey(first);$('group-filter').onchange();}}
+    // Keep restored selections visible; never switch to an unrelated imported group.
+    if(!previousGroup && checked.size){const selected=data.projects.filter(p=>p.rois.some(r=>checked.has(r.id)));const keys=new Set(selected.map(groupKey));if(keys.size===1){$('group-filter').value=[...keys][0];filterCatalog();}}
     if (!$('catalog').children.length) $('catalog').textContent='Import a CSV, or import a movie in the analysis page.';
-  } catch(error) {$('message').textContent=error.message;}
+  } catch(error) {
+    $('group-status').textContent='Experiment groups could not load: '+error.message;
+    $('catalog').textContent='The saved-recording catalog is unavailable. Check that the project folder is downloaded, then reload experiment groups.';
+    $('retry-catalog').hidden=false;
+    $('message').textContent=error.message;
+  }
 }
+$('retry-catalog').onclick=initialize;
 $('search').oninput=filterCatalog;$('structure-filter').onchange=filterCatalog;
 $('group-filter').onchange=()=>{
   filterCatalog();const project=catalogProjects.find(p=>groupKey(p)===$('group-filter').value);
@@ -81,7 +95,7 @@ $('group-filter').onchange=()=>{
     $('cycle-mode').value=imported?'single':project.profile?.experiment_type==='pacmn'?'separate':'single';
     $('averaging-unit').value=members.every(p=>p.profile?.culture&&p.profile?.well)?'culture':'recording';
     filterCatalog();
-    if(!selectedInputs().length){for(const section of $('catalog').querySelectorAll('.project'))if(!section.hidden)for(const input of section.querySelectorAll('input[type=checkbox]:not(:disabled)'))if(!input.parentElement.hidden)input.checked=true;countSelection();}
+
   }
 };
 $('bulk-labels').onclick=()=>editLabels(null);
@@ -89,8 +103,11 @@ $('save-labels').onclick=async()=>{
   $('save-labels').disabled=true;
   try{
     const profile={};for(const key of labelFields){const value=$('label-'+key).value.trim();if(labelTarget||value)profile[key]=value;}
-    const result=await(await request('/api/dashboard/profiles',post({recording_ids:labelTarget?[labelTarget]:selectedRecordings(),profile}))).json();
-    await initialize();$('message').textContent=`Labels saved for ${result.updated} recordings. Choose the experiment group above.`;
+    const ids=labelTarget?[labelTarget]:selectedRecordings();
+    const result=await(await request('/api/dashboard/profiles',post({recording_ids:ids,profile}))).json();
+    await initialize();const updated=catalogProjects.find(p=>ids.includes(p.id));
+    if(updated){$('group-filter').value=groupKey(updated);$('search').value='';filterCatalog();}
+    $('message').textContent=`Labels saved for ${result.updated} recordings. Review comparison settings and click Compare.`;
   }catch(error){$('message').textContent=error.message;}finally{$('save-labels').disabled=false;}
 };
 for(const [id,selected] of [['select-all-rois',true],['clear-all-rois',false]]){
@@ -98,6 +115,10 @@ for(const [id,selected] of [['select-all-rois',true],['clear-all-rois',false]]){
 }
 $('alignment').onchange=()=>{if($('alignment').value==='stimulus'){$('baseline_start').value=-10;$('baseline_end').value=0;$('response_start').value=0;}else{$('baseline_start').value=0;$('baseline_end').value=10;$('response_start').value=10;$('cycle-mode').value='single';}};
 $('compare').onclick=async()=>{
+  const members=catalogProjects.filter(p=>selectedRecordings().includes(p.id));
+  if(!members.length){$('message').textContent='Select at least one ROI in the current group and structure.';return;}
+  if(members.some(p=>['experiment_type','condition','sensor','protocol'].some(k=>!p.profile?.[k]))){editLabels(null);$('message').textContent='Your recordings are selected. Fill in experiment type, condition, sensor and protocol under Label recordings together, then save labels before comparing.';return;}
+  if($('averaging-unit').value==='culture' && members.some(p=>!p.profile?.culture||!p.profile?.well)){$('message').textContent='Culture averaging requires culture and well IDs. Choose Recordings under Average and calculate SEM across, or add those labels.';return;}
   $('compare').disabled=true;$('result').hidden=true;$('message').textContent='Measuring selected ROIs once and preparing all three graphs…';
   const options={roi_ids:selectedInputs().map(e=>e.value), alignment:$('alignment').value,cycle_mode:$('cycle-mode').value,averaging_unit:$('averaging-unit').value,strict_group:true};
   for(const key of ['baseline_start','baseline_end','response_start','response_end']) options[key]=$(key).value===''?null:Number($(key).value);
@@ -109,9 +130,18 @@ $('compare').onclick=async()=>{
   }catch(error){$('message').textContent=error.message;}finally{$('compare').disabled=false;}
 };
 async function displayComparison(data){
-    const blob=await(await request('/api/dashboard/export/png',post({snapshot_id:data.snapshot_id}))).blob();
+    const hidden=data.options?.hidden_roi_ids||[];
+    currentOptions={snapshot_id:data.snapshot_id,hidden_roi_ids:hidden};
+    const blob=await(await request('/api/dashboard/export/png',post(currentOptions))).blob();
     if(imageUrl) URL.revokeObjectURL(imageUrl);imageUrl=URL.createObjectURL(blob);$('plot').src=imageUrl;
-    currentOptions={snapshot_id:data.snapshot_id};$('message').textContent=`${data.roi_count} ROIs · ${data.recording_count} recordings · n = ${data.n} ${data.unit}`+(data.cycles?` · ${data.cycles.length} separate cycles`:data.averaged_cycle_count?` · ${data.averaged_cycle_count} cycles averaged within ROI`:'');
+    currentOptions={snapshot_id:data.snapshot_id,hidden_roi_ids:hidden};
+    curveControls('result-curve-controls',data.roi_traces.map(t=>({id:t.id,name:t.name})),new Set(hidden),async excluded=>{
+      currentOptions.hidden_roi_ids=[...excluded];const sequence=++comparisonPlotSequence;
+      $('curve-status').textContent='Updating ROI curves…';
+      try{const blob=await(await request('/api/dashboard/export/png',post(currentOptions))).blob();if(sequence!==comparisonPlotSequence)return;if(imageUrl)URL.revokeObjectURL(imageUrl);imageUrl=URL.createObjectURL(blob);$('plot').src=imageUrl;$('curve-status').textContent=`${data.roi_traces.length-excluded.size} of ${data.roi_traces.length} ROI curves shown. Mean and SEM still use all analysed ROIs.`;}catch(error){$('curve-status').textContent=error.message;}
+    });
+    $('curve-status').textContent='Untick a curve to hide it. Mean and SEM still use all analysed ROIs; to exclude an ROI from calculations, untick it on the left and Compare again.';
+    $('message').textContent=`${data.roi_count} ROIs · ${data.recording_count} recordings · n = ${data.n} ${data.unit}`+(data.cycles?` · ${data.cycles.length} separate cycles`:data.averaged_cycle_count?` · ${data.averaged_cycle_count} cycles averaged within ROI`:'');
     $('warnings').textContent=data.warnings.join(' ');$('method').textContent=data.method;
     $('window').textContent=`Measured response window: ${data.response_actual[0].toFixed(2)} to ${data.response_actual[1].toFixed(2)} s (shared sampled points).`;
     const metrics=data.cycles?data.cycles.flatMap((c,i)=>c.metrics.map(m=>({...m,cycle:i+1}))):data.metrics;
@@ -123,7 +153,7 @@ async function displayComparison(data){
 }
 document.querySelectorAll('[data-export]').forEach(button=>button.onclick=async()=>{
   button.disabled=true;
-  try{const kind=button.dataset.export,blob=await(await request(`/api/dashboard/export/${kind}`,post({...currentOptions,view:$('graph-view').value,name:$('analysis-name').value}))).blob();const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`experiment_comparison_${$('graph-view').value}.${kind}`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){$('message').textContent=error.message;}finally{button.disabled=false;}
+  try{const kind=button.dataset.export,blob=await(await request(`/api/dashboard/export/${kind}`,post({...currentOptions,view:$('graph-view').value,name:$('analysis-name').value}))).blob();const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=`experiment_comparison_${$('graph-view').value}.${kind}`;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);}catch(error){$('message').textContent=error.message;}finally{button.disabled=false;}
 });
 initialize().then(loadSavedAnalyses);
 
@@ -135,9 +165,9 @@ function csvSelect(id, headers, selected, emptyLabel) {
 }
 async function previewImport(resetSheet=false){
   $('csv-settings').hidden=true;$('csv-status').textContent='Reading spreadsheet…';
-  const file=$('csv-file').files[0];if(!file){$('csv-status').textContent='Choose an XLSX or CSV file.';return;}
+  const file=activeImportFile();if(!file){$('csv-status').textContent='Choose an XLSX or CSV file.';return;}
   try{
-    const form=new FormData();form.append('file',file);
+    const form=importForm();
     if(!resetSheet){form.append('sheet',$('xlsx-sheet').value);form.append('header_row',$('xlsx-header').value);}
     const data=await(await request('/api/dashboard/csv/preview',{method:'POST',body:form})).json();
     $('xlsx-options').hidden=!(data.sheets?.length);
@@ -158,7 +188,7 @@ async function previewImport(resetSheet=false){
     $('csv-settings').hidden=false;
   }catch(error){$('csv-status').textContent=error.message;}
 }
-$('csv-file').onchange=()=>{$('xlsx-header').value=1;previewImport(true);};
+$('csv-file').onchange=()=>{uploadQueue=null;$('upload-queue').hidden=true;$('xlsx-header').value=1;previewImport(true);};
 $('xlsx-sheet').onchange=()=>previewImport();
 $('xlsx-preview').onclick=()=>previewImport();
 $('csv-save').onclick=async()=>{
@@ -166,12 +196,15 @@ $('csv-save').onclick=async()=>{
   $('csv-save').disabled=true;
   try{
     const options={sheet:$('xlsx-sheet').value,header_row:Number($('xlsx-header').value),name:$('csv-name').value,kind:$('csv-kind').value,time_column:$('csv-time').value,time_unit:$('csv-time-unit').value,interval_s:$('csv-interval').value,roi_column:$('csv-roi').value,background_column:$('csv-background').value,no_background:$('csv-no-background').checked,stimulus_s:$('csv-stimulus').value,value_columns:[...$('csv-values').querySelectorAll('input:checked')].map(e=>e.value)};
-    const form=new FormData();form.append('file',$('csv-file').files[0]);form.append('options',JSON.stringify(options));
+    const form=importForm();form.append('options',JSON.stringify(options));
     const result=await(await request('/api/dashboard/csv/import',{method:'POST',body:form})).json();
     await initialize();
-    for(const input of $('catalog').querySelectorAll('input'))if(input.value.startsWith(`csv:${result.id}:`))input.checked=true;
+    $('group-filter').value='';$('structure-filter').value='';$('search').value='';
+    for(const input of $('catalog').querySelectorAll('input'))input.checked=input.value.startsWith(`csv:${result.id}:`);
+    filterCatalog();
     countSelection();
-    $('csv-status').textContent=`Saved ${result.name}: ${result.trace_count} traces. Selected in the experiment list; set response windows and click Compare.`;
+    $('csv-status').textContent=`Saved ${result.name}: ${result.trace_count} traces. Selected in the experiment list. Review labels and response windows before Compare.`;
+    if(uploadQueue){const option=$('upload-entry').selectedOptions[0];option.textContent='✓ Saved — '+activeImportFile().name;$('bundle-status').textContent=`Saved ${result.name}. Choose the next table to review, or skip companion tables you do not need.`;}
   }catch(error){$('csv-status').textContent=error.message;}finally{$('csv-save').disabled=false;}
 };
 
@@ -180,6 +213,8 @@ async function loadSavedAnalyses(){
   try{
     const data=await(await request('/api/dashboard/analyses')).json();
     $('saved-analysis').replaceChildren(new Option('Choose a saved analysis',''));
+    $('export-saved').disabled=!data.analyses.length;
+    $('export-saved-help').textContent=data.analyses.length?'Downloads saved group analyses. Use the preview download buttons below for selected traces.':'No saved analyses yet. You can download the selected trace preview below without saving an analysis.';
     for(const a of data.analyses)$('saved-analysis').add(new Option(`${a.name} · ${a.updated_at.slice(0,10)}`,a.id));
     if(activeAnalysisId)$('saved-analysis').value=activeAnalysisId;
   }catch(error){$('saved-status').textContent=error.message;}
@@ -224,7 +259,7 @@ $('export-saved').onclick=async()=>{
   const button=$('export-saved');button.disabled=true;$('saved-status').textContent='Building one package from saved group results…';
   try{
     const blob=await(await request('/api/dashboard/analyses-package',post({}))).blob();
-    const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='saved_experiment_groups.zip';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+    const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='saved_experiment_groups.zip';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
     $('saved-status').textContent='Package ready. Saved analyses remain available for adding future recordings.';
   }catch(error){$('saved-status').textContent=error.message;}finally{button.disabled=false;}
 };
@@ -259,18 +294,74 @@ $('update-segments').onclick=async()=>{
 function scheduleNativePreview(){
   clearTimeout(nativePreviewTimer);const sequence=++nativePreviewSequence;
   $('native-preview-plot').hidden=true;
+  document.querySelectorAll('[data-preview-export]').forEach(b=>b.disabled=true);
+  const ids=new Set(selectedInputs().map(e=>e.value));
+  const traces=catalogProjects.flatMap(p=>p.rois.filter(r=>ids.has(r.id)).map(r=>({id:r.id,name:p.name+' / '+r.label})));
+  curveControls('preview-curve-controls',traces,hiddenPreviewRois,()=>scheduleNativePreview());
   nativePreviewTimer=setTimeout(()=>updateNativePreview(sequence),250);
 }
 async function updateNativePreview(sequence){
-  const ids=selectedInputs().map(e=>e.value),status=$('native-preview-status');
-  if(!ids.length){status.textContent='Choose a group and select ROIs to display their traces.';return;}
-  if(ids.some(id=>!id.startsWith('csv:'))){status.textContent='For movie projects, choose ROIs and use Compare to calculate their traces.';return;}
+  const ids=visiblePreviewIds(),status=$('native-preview-status');
+  if(!ids.length){status.textContent='Select ROIs and tick at least one curve below to display or download traces.';return;}
   status.textContent='Loading saved ROI traces…';
   try{
     const blob=await(await request('/api/dashboard/trace-preview',post({roi_ids:ids}))).blob();
     if(sequence!==nativePreviewSequence)return;
     if(nativePreviewUrl)URL.revokeObjectURL(nativePreviewUrl);
     nativePreviewUrl=URL.createObjectURL(blob);$('native-preview-plot').src=nativePreviewUrl;$('native-preview-plot').hidden=false;
-    status.textContent=`${ids.length} selected ROI traces. Untick ROIs or recordings to update the preview. Recorded stimulation times are still needed for cycle alignment.`;
+    document.querySelectorAll('[data-preview-export]').forEach(b=>b.disabled=false);
+    status.textContent=`Saved traces for your selection are shown below; the graph reports traces that still need Compare. Untick ROIs to update. Preview uses saved ΔF/F at original times and its saved baseline; Compare uses the current settings.`;
   }catch(error){if(sequence===nativePreviewSequence)status.textContent=error.message;}
 }
+
+let uploadQueue=null;
+function activeImportFile(){
+  return uploadQueue ? uploadQueue.entries.find(e=>e.id===$('upload-entry').value) : $('csv-file').files[0];
+}
+function importForm(){
+  const form=new FormData();
+  if(uploadQueue){form.append('upload_token',uploadQueue.token);form.append('entry_id',$('upload-entry').value);}
+  else if($('csv-file').files[0])form.append('file',$('csv-file').files[0]);
+  return form;
+}
+async function uploadBundle(input){
+  if(!input.files.length)return;
+  $('bundle-status').textContent='Uploading and checking tables…';
+  $('bundle-zip').disabled=$('bundle-folder').disabled=true;
+  try{
+    const form=new FormData();
+    for(const file of input.files)form.append('files',file,file.webkitRelativePath||file.name);
+    const data=await(await request('/api/dashboard/uploads',{method:'POST',body:form})).json();
+    uploadQueue=data;$('upload-entry').replaceChildren(...data.entries.map(e=>new Option(e.name,e.id)));
+    $('upload-queue').hidden=false;$('csv-import').open=true;
+    $('bundle-status').textContent=`${data.entries.length} tables ready to review; ${data.skipped_count} non-table files skipped. Choose each trace table, review the mapping below and save it. Companion summaries should not be imported as additional recordings.`;
+    $('xlsx-header').value=1;await previewImport(true);
+  }catch(error){$('bundle-status').textContent=error.message;}
+  finally{$('bundle-zip').disabled=$('bundle-folder').disabled=false;input.value='';}
+}
+$('bundle-zip').onchange=()=>uploadBundle($('bundle-zip'));
+$('bundle-folder').onchange=()=>uploadBundle($('bundle-folder'));
+$('upload-entry').onchange=()=>{$('xlsx-header').value=1;previewImport(true);};
+
+function curveControls(target,traces,excluded,onchange){
+  const container=$(target);container.replaceChildren();
+  if(!traces.length)return;
+  const ids=new Set(traces.map(t=>t.id));
+  for(const [label,hide] of [['Show all',false],['Hide all',true]]){
+    const button=document.createElement('button');button.type='button';button.className='button secondary';button.textContent=label;
+    button.onclick=()=>{for(const id of ids)hide?excluded.add(id):excluded.delete(id);for(const input of container.querySelectorAll('input'))input.checked=!excluded.has(input.value);onchange(new Set([...excluded].filter(id=>ids.has(id))));};container.append(button);
+  }
+  const choices=document.createElement('div');choices.className='curve-choices';
+  for(const trace of traces){const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';input.value=trace.id;input.checked=!excluded.has(trace.id);input.onchange=()=>{input.checked?excluded.delete(trace.id):excluded.add(trace.id);onchange(new Set([...excluded].filter(id=>ids.has(id))));};label.append(input,document.createTextNode(trace.name));choices.append(label);}
+  container.append(choices);
+}
+function visiblePreviewIds(){return selectedInputs().map(e=>e.value).filter(id=>!hiddenPreviewRois.has(id));}
+document.querySelectorAll('[data-preview-export]').forEach(button=>button.onclick=async()=>{
+  button.disabled=true;const kind=button.dataset.previewExport;
+  $('native-preview-status').textContent='Preparing download…';
+  try{
+    const blob=await(await request('/api/dashboard/trace-preview',post({roi_ids:visiblePreviewIds(),format:kind,download:true}))).blob();
+    const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='selected_traces.'+kind;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
+    $('native-preview-status').textContent='Download prepared. Check your browser’s Downloads. Only visible saved curves are included.';
+  }catch(error){$('native-preview-status').textContent=error.message;}finally{button.disabled=false;}
+});

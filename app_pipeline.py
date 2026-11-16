@@ -14,6 +14,7 @@ from oir_pipeline.service import CacheCorruptionError, IntegrityAcknowledgementR
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
+app.config["MAX_FORM_PARTS"] = 1000
 service = PipelineService(PipelineConfig.from_environment(Path(__file__).parent))
 comparison_snapshots = OrderedDict()
 comparison_lock = Lock()
@@ -69,10 +70,8 @@ def dashboard_catalog():
 def dashboard_csv_preview():
     from oir_pipeline.csv_import import preview
     try:
-        upload = request.files.get("file")
-        if upload is None:
-            raise ValueError("Choose a CSV or XLSX file.")
-        return jsonify(preview(upload.read(), upload.filename or "",
+        content, filename = dashboard_upload_table()
+        return jsonify(preview(content, filename,
                                request.form.get("sheet"), request.form.get("header_row", 1)))
     except Exception as exc:
         return api_error(exc)
@@ -83,10 +82,8 @@ def dashboard_csv_import():
     import json
     from oir_pipeline.csv_import import save_import
     try:
-        upload = request.files.get("file")
-        if upload is None:
-            raise ValueError("Choose a CSV or XLSX file.")
-        result = save_import(service, upload.read(), upload.filename or "experiment.csv",
+        content, filename = dashboard_upload_table()
+        result = save_import(service, content, filename,
                              json.loads(request.form.get("options", "{}")))
         return jsonify({"id": result["id"], "name": result["name"],
                         "trace_count": len(result["traces"])}), 201
@@ -94,11 +91,45 @@ def dashboard_csv_import():
         return api_error(exc)
 
 
+def dashboard_upload_table():
+    if request.form.get('upload_token'):
+        from oir_pipeline.upload_bundle import staged_table
+        return staged_table(service, request.form['upload_token'], request.form.get('entry_id'))
+    upload = request.files.get('file')
+    if upload is None:
+        raise ValueError('Choose a CSV or XLSX file.')
+    return upload.read(), upload.filename or 'experiment.csv'
+
+
+@app.post('/api/dashboard/uploads')
+def dashboard_upload_bundle():
+    from oir_pipeline.upload_bundle import stage_bundle, MAX_BYTES
+    from werkzeug.exceptions import RequestEntityTooLarge
+    request.max_content_length = MAX_BYTES
+    try:
+        uploads = request.files.getlist('files')
+        if not uploads:
+            raise ValueError('Choose ZIP files or a folder of exported tables.')
+        return jsonify(stage_bundle(service, uploads)), 201
+    except RequestEntityTooLarge:
+        return jsonify(error='Upload exceeds 256 MB. Choose a smaller folder or ZIP.'), 413
+    except Exception as exc:
+        return api_error(exc)
+
+
 @app.post("/api/dashboard/trace-preview")
 def dashboard_trace_preview():
-    from oir_pipeline.trace_preview import plot_imported_traces
+    import io
+    from oir_pipeline.trace_preview import export_preview
     try:
-        return Response(plot_imported_traces(service, (request.get_json() or {}).get("roi_ids", [])), mimetype="image/png")
+        options = request.get_json() or {}
+        kind = options.get('format', 'png')
+        mime = {'png':'image/png','svg':'image/svg+xml','csv':'text/csv','zip':'application/zip'}
+        if kind not in mime:
+            raise ValueError('Choose PNG, SVG, CSV or ZIP.')
+        content = export_preview(service, options.get('roi_ids', []), kind)
+        return send_file(io.BytesIO(content), mimetype=mime[kind], as_attachment=bool(options.get('download')),
+                         download_name=f'selected_traces.{kind}')
     except Exception as exc:
         return api_error(exc)
 
@@ -123,7 +154,8 @@ def dashboard_export(kind):
             raise ValueError("Unsupported export format")
         options = request.get_json() or {}
         result = comparison_result(options)
-        result = dict(result, options=dict(result["options"], view=options.get("view", "all")))
+        result = dict(result, options=dict(result["options"], view=options.get("view", "all"),
+                                          hidden_roi_ids=options.get('hidden_roi_ids', result['options'].get('hidden_roi_ids', []))))
         if kind == "zip":
             from oir_pipeline.analysis_store import result_package
             content = result_package([{"name": options.get("name") or "Group analysis", "result": result}])
@@ -220,7 +252,10 @@ def dashboard_save_analysis():
         options = request.get_json() or {}
         if not options.get("snapshot_id"):
             raise ValueError("Compare the selected ROIs before saving.")
-        return jsonify(save_analysis(service, options.get("name"), comparison_result(options), options.get("id")))
+        result = comparison_result(options)
+        result = dict(result, options=dict(result['options'],
+                      hidden_roi_ids=options.get('hidden_roi_ids', result['options'].get('hidden_roi_ids', []))))
+        return jsonify(save_analysis(service, options.get("name"), result, options.get("id")))
     except Exception as exc:
         return api_error(exc)
 

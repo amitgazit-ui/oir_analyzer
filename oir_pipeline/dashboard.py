@@ -302,6 +302,28 @@ def _compare_cycles(service, options):
 
 
 def compare(service, options):
+    # Validate selection metadata before the potentially expensive movie pass.
+    selected, classes = {}, set()
+    for rid in dict.fromkeys(options.get('roi_ids', [])):
+        if rid.startswith('csv:'):
+            data, trace = load_trace(service, rid)
+            selected['csv:' + data['id']] = None
+            classes.add(trace.get('class_name', data['kind']))
+        else:
+            roi = service.db.get_roi(rid)
+            if roi['status'] != 'accepted' or not roi['visible'] or roi['class_name'] == 'background':
+                raise ValueError('Only accepted, visible signal ROIs can be compared.')
+            selected[roi['project_id']] = None
+            classes.add(roi['class_name'])
+    if not selected:
+        raise ValueError('Select at least one accepted ROI.')
+    labels = profiles(service)
+    chosen = [labels.get(pid, {}) for pid in selected]
+    validate_group(chosen, options.get('strict_group', False))
+    if options.get('strict_group') and len(classes) > 1:
+        raise ValueError('Choose one ROI structure/channel at a time; soma, axon and imported unclassified traces stay separate.')
+    if options.get('averaging_unit') == 'culture' and any(not p.get('culture') or not p.get('well') for p in chosen):
+        raise ValueError('Culture averaging needs culture and well IDs for every selected recording. Use recording summaries for older data.')
     result = _compare_cycles(service, options)
     if options.get('include_spatial'):
         from .spatial_review import build_spatial
@@ -317,6 +339,7 @@ def plot(result, fmt="png"):
         raise ValueError("Unknown graph view.")
     fig = Figure(figsize=(5 * len(views), 3.5 * len(rows)), layout="constrained")
     axes = fig.subplots(len(rows), len(views), squeeze=False)
+    hidden = set(result['options'].get('hidden_roi_ids', []))
     for index, row in enumerate(rows):
         x, mean = np.asarray(row["time_s"]), np.asarray(row["mean"])
         for ax, graph in zip(axes[index], views):
@@ -325,10 +348,14 @@ def plot(result, fmt="png"):
                 colors = {pid: f"C{i % 10}" for i, pid in enumerate(ids)}
                 seen = set()
                 for trace in row["roi_traces"]:
+                    if trace['id'] in hidden:
+                        continue
                     pid = trace["recording_id"]
                     ax.plot(x, trace["values"], lw=.9, alpha=.65, color=colors[pid],
                             label=next(t["name"] for t in row["traces"] if t["id"] == pid) if pid not in seen else None)
                     seen.add(pid)
+                if not seen:
+                    ax.text(.5, .5, 'All ROI curves hidden', transform=ax.transAxes, ha='center')
             else:
                 ax.plot(x, mean, color="#087f76", lw=2.5, label=f"Mean (n={row['n']} {row['unit']})")
                 if graph == "sem" and row["n"] > 1:

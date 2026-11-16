@@ -75,3 +75,22 @@ class DashboardTests(unittest.TestCase):
             default_baseline(np.arange(5.), [{'start_s':2}])
 
 if __name__=='__main__': unittest.main()
+
+class GraphVisibilityTests(unittest.TestCase):
+    def test_hidden_curves_apply_to_all_cycles_without_changing_statistics(self):
+        from unittest.mock import patch
+        from matplotlib.axes import Axes
+        from copy import deepcopy
+        result=compare(FakeService(),dict(roi_ids=['0','1','2'],baseline_start=0,baseline_end=2,response_start=2,response_end=3))
+        original=deepcopy(result)
+        result['options']=dict(result['options'],view='rois',hidden_roi_ids=['0','1'])
+        result['cycles']=[deepcopy(original),deepcopy(original)]
+        calls=[];plot_original=Axes.plot
+        def capture(axis,*args,**kwargs):
+            calls.append(args);return plot_original(axis,*args,**kwargs)
+        with patch.object(Axes,'plot',capture):
+            self.assertTrue(plot(result).startswith(b'\x89PNG'))
+        self.assertEqual(len(calls),2)
+        self.assertEqual(result['mean'],original['mean'])
+        self.assertEqual(result['roi_count'],3)
+        self.assertEqual(len(result['roi_traces']),3)
